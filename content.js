@@ -87,6 +87,32 @@
     return "未知大小";
   }
 
+  /**
+   * 提取下载链接对应的日期（用户规范）：从链接所在行/附近文本中匹配日期，
+   * 支持 2024-05-01 / 2024/05/01 / 2024.05.01（可带 HH:MM）与 2024年5月1日 格式。
+   * 逐层向上查找，取最近一层含日期的元素（如 javbus 表格的「分享日期」列、磁力行）。
+   * 找不到返回 ""
+   */
+  function extractDate(a) {
+    const DATE_RE = /(\d{4}[-/.]\d{1,2}[-/.]\d{1,2}(?:\s+\d{1,2}:\d{2}(?::\d{2})?)?|\d{4}年\d{1,2}月\d{1,2}日)/;
+    if (!a) return "";
+    if (a.title) {
+      const m = a.title.match(DATE_RE);
+      if (m) return m[1];
+    }
+    const self = (a.textContent || "").trim();
+    if (self) {
+      const m = self.match(DATE_RE);
+      if (m) return m[1];
+    }
+    let node = a;
+    for (let depth = 0; node && depth < 5; depth++, node = node.parentElement) {
+      const m = (node.textContent || "").match(DATE_RE);
+      if (m) return m[1];
+    }
+    return "";
+  }
+
   /** 提取下载链接名称（magnet：dn 参数 / 链接文本；ed2k：链接中的文件名） */
   function extractName(href, a, type) {
     if (type === "ed2k") {
@@ -231,8 +257,9 @@
    * 站点专属标题候选（用户规范）：
    *  - javdb.com：格式为「番号 + 标题内容」，即同容器内
    *    <savdiv class="sav-id">（番号，如 IPX-883）或形如 <strong>FNS-260</strong> 的元素
-   *    + <strong class="current-title">（标题）→ "IPX-883 ズボラ義理姉の…加美杏奈"；
-   *    取文本时只拼接可见后代，display:none 的 origin-title / 顯示原標題 不计入
+   *    + 标题内容 → "IPX-883 标题"；
+   *    标题内容优先取同容器内的 .origin-title（原標題，虽被 display:none 隐藏但正是
+   *    要用的文本；current-title 可能是中文译名），没有时才用 .current-title 自身文本
    *  - javbus.com：<h3> 内含 <savdiv class="sav-id infoFirst">（番号）+ 标题文字，
    *    取 h3 的可见文本 → "START-607 おねだり...恋渕ももな"
    *  - 优先级：番号+标题组合（javdb）→ 标题标签(h1~h6)可见文本 → 父元素可见文本
@@ -243,14 +270,20 @@
     const headingBased = [];  // 标题标签(h1~h6)的可见文本
     const nonHeading = [];    // 父元素可见文本（列表页兜底）
 
-    // 1) .current-title：取自身可见文本，并在前面补上同一容器内的番号 → "IPX-883 标题"
-    //    番号优先容器内 .sav-id，其次同级形如 "FNS-260" 的元素（部分页面无 sav-id）
+    // 1) .current-title：标题内容优先取同一容器内的 .origin-title（原標題，javdb 用
+    //    display:none 隐藏它、点击「顯示原標題」才显示；此时 current-title 可能是
+    //    中文译名，应使用原标题），没有 .origin-title 时才用 current-title 自身文本；
+    //    再在前面补上同一容器内的番号 → "IPX-883 标题"
     for (const el of document.querySelectorAll(".current-title")) {
       if (!isVisibleEl(el)) continue;
-      let t = clean(visibleTextOf(el));
-      if (!t) continue;
       const heading = el.closest("h1,h2,h3,h4,h5,h6");
       const scope = heading || el.parentElement || document;
+      // 原标题（<span class="origin-title">，被隐藏但正是要用的文本）
+      let originText = "";
+      const originEl = scope.querySelector ? scope.querySelector(".origin-title") : null;
+      if (originEl) originText = clean(originEl.textContent || "");
+      let t = originText || clean(visibleTextOf(el));
+      if (!t) continue;
       const code = codeFromContainer(scope);
       if (code && t.indexOf(code) !== 0) t = code + " " + t;
       withCode.push(t);
@@ -515,6 +548,7 @@
         url: href,
         name: extractName(href, a, type),
         size: sizeText,
+        date: extractDate(a),
         bytes: xl && /^\d+$/.test(xl) ? parseInt(xl, 10) : parseSizeBytes(sizeText),
       });
     };
@@ -790,6 +824,11 @@
       font-size: 12px; color: #4e5969;
       background: #f2f3f5; border-radius: 4px; padding: 1px 8px;
     }
+    .m115-date {
+      display: inline-block; margin-top: 3px; margin-left: 6px;
+      font-size: 12px; color: #4e5969;
+      background: #f2f3f5; border-radius: 4px; padding: 1px 8px;
+    }
     .m115-btn {
       flex: 0 0 auto; min-width: 68px;
       padding: 6px 14px;
@@ -946,7 +985,8 @@
         "div",
         { class: "m115-info" },
         h("div", { class: "m115-name", title: it.name, text: it.name }),
-        h("span", { class: "m115-size", text: it.size })
+        h("span", { class: "m115-size", text: it.size }),
+        it.date ? h("span", { class: "m115-date", text: "📅 " + it.date }) : null
       );
       const btn = h("button", { class: "m115-btn", text: "转存" });
       btn.addEventListener("click", () => doTransfer(it, btn));
