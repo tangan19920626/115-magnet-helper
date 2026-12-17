@@ -306,10 +306,10 @@ async function prepareImageBytes(filename, bytes) {
   }
 }
 
-/** 是否需要对图片请求注入 Referer/Cookie：仅 javbus 需要（javdb 不需要，用户规范） */
+/** 是否需要对图片请求注入 Referer/Cookie：仅 javbus（含 javbus+数字 镜像域名）需要 */
 function shouldInjectHeaders(referer) {
   const host = hostOf(referer || "");
-  return /(^|\.)javbus\.com$/i.test(host);
+  return /(^|\.)javbus\d*\.com$/i.test(host);
 }
 
 /**

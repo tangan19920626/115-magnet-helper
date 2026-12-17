@@ -1,6 +1,6 @@
 # 115 磁力分析助手（Chrome 扩展）
 
-仅在 **javdb.com / javbus.com** 生效的 Chrome 扩展（Manifest V3），完整流程：
+仅在 **javdb.com / javbus.com 及其数字镜像域名**（如 `javdb581.com`、`javbus123.com`）生效的 Chrome 扩展（Manifest V3），完整流程：
 
 1. **自动获取 Cookie**：自动获取 `https://115.com` 的 Cookie（后台获取并缓存，Cookie 变化时自动刷新）；
 2. **自动查重**：页面加载完成后立刻分析并查重（用标题最前面的字母-数字番号查询 115）：

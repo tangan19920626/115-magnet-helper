@@ -18,6 +18,17 @@
   if (window.__MAGNET115_INJECTED__) return;
   window.__MAGNET115_INJECTED__ = true;
 
+  // 生效域名：javdb 及数字镜像域名（javdb.com / javdb581.com / javdb123.com …）、
+  // javbus 同类域名。Chrome match pattern 无法表达 "javdb+数字.com"，
+  // 因此 manifest 在所有 http/https 站点注册内容脚本，这里按域名正则过滤。
+  function isJavdbHost(h) {
+    return /(^|\.)javdb\d*\.com$/i.test(h || "");
+  }
+  function isJavbusHost(h) {
+    return /(^|\.)javbus\d*\.com$/i.test(h || "");
+  }
+  if (!isJavdbHost(location.hostname) && !isJavbusHost(location.hostname)) return;
+
   /* ================= 工具函数 ================= */
 
   /** 从 magnet 链接中提取参数（兼容无 ? 号或大小写差异） */
@@ -264,8 +275,9 @@
 
   /**
    * 站点专属图片地址（用户规范）：
-   *  - javdb.com：div.video-meta-panel 内部的图片地址
-   *  - javbus.com：a.bigImage 内部的图片地址，相对路径拼接在 https://www.javbus.com 之后
+   *  - javdb（含 javdb+数字 镜像域名）：div.video-meta-panel 内部的图片地址
+   *  - javbus（含 javbus+数字 镜像域名）：a.bigImage 内部的图片地址，
+   *    相对路径拼接在当前页面 origin 之后（即 https://www.javbus.com 或镜像域名）
    * 兼容懒加载：img 的 data-src / data-original / data-lazy-src 等属性
    */
   function getSiteSpecificImageUrl() {
@@ -278,21 +290,21 @@
           img.getAttribute("data-original") ||
           img.getAttribute("data-lazy-src"))) ||
       "";
-    if (host === "javdb.com" || host.endsWith(".javdb.com")) {
+    if (isJavdbHost(host)) {
       const panel = document.querySelector("div.video-meta-panel");
       if (panel) {
         const img = panel.querySelector("img");
         if (img) return imgSrc(img) || null;
       }
     }
-    if (host === "javbus.com" || host.endsWith(".javbus.com")) {
+    if (isJavbusHost(host)) {
       const a = document.querySelector("a.bigImage");
       if (a) {
         const img = a.querySelector("img");
         let src = imgSrc(img) || a.getAttribute("href") || "";
         if (!src) return null;
         if (/^\/\//.test(src)) src = "https:" + src;
-        else if (/^\//.test(src)) src = "https://www.javbus.com" + src;
+        else if (/^\//.test(src)) src = location.origin + src;
         return src;
       }
     }
@@ -962,7 +974,7 @@
     if (lastAnalysis.imageUrl) {
       const imageUrl = lastAnalysis.imageUrl;
       const referer = location.href; // 当前页面地址 = Referer（仅 javbus 使用）
-      const needRefererInjection = /(^|\.)javbus\.com$/i.test(location.hostname);
+      const needRefererInjection = isJavbusHost(location.hostname);
       // 仅 javbus：注册 DNR 注入（返回规则 id，取完后注销）
       let imgRuleId = null;
       if (needRefererInjection) {
