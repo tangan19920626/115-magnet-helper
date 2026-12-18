@@ -604,6 +604,33 @@ async function deleteFiles(pid, fileIds) {
 }
 
 /**
+ * 移除多条 115 文件/目录（用户规范）：按父目录 pid 分组调用 rb/delete。
+ * items: [{ pid, fid }]，返回 { ok, removed, error_msg? }
+ */
+async function remove115Items(items) {
+  const groups = new Map();
+  for (const it of items || []) {
+    const pid = String(it.pid || "");
+    const fid = String(it.fid || "");
+    if (!fid) continue;
+    if (!groups.has(pid)) groups.set(pid, []);
+    groups.get(pid).push(fid);
+  }
+  let ok = true;
+  const errors = [];
+  let removed = 0;
+  for (const [pid, fids] of groups) {
+    const r = await deleteFiles(pid, fids);
+    if (r.ok) removed += fids.length;
+    else {
+      ok = false;
+      errors.push(r.error_msg || "未知错误");
+    }
+  }
+  return { ok, removed, error_msg: errors.join("；") };
+}
+
+/**
  * 图片上传成功后，把刚上传的图片重命名为页面标题（115 会保留原扩展名）。
  * 先在目录中按原始文件名找到刚上传的图片，再调用 batch_rename。
  * 返回 { ok, name?, error_msg? }
@@ -916,10 +943,19 @@ async function searchExistingMovies(title, code) {
     // 用户规范（115 data 字段）：
     //  - fid 存在且非空 → 文件，dp 为其父目录名称
     //  - fid 为空 → 目录，n 即目录自身名称
-    const matchesInfo = matches.slice(0, 10).map((m) => {
+    const matchesInfo = matches.slice(0, 20).map((m) => {
       const isFile = m.fid != null && String(m.fid) !== "";
       const dirName = isFile ? String(m.dp || "") : String(m.n || "");
-      return { n: m.n, fid: m.fid, dp: m.dp || "", dirName };
+      // 用户规范（115 data 字段）：fid 非空 → 文件（cid=所在目录id）；fid 为空 → 目录（cid=目录自身id，pid=父目录id）
+      // 统一成删除参数：fid=自身id、pid=父目录id
+      return {
+        n: String(m.n || ""),
+        isDir: !isFile,
+        fid: isFile ? String(m.fid) : String(m.cid || ""),
+        pid: isFile ? String(m.cid || "") : String(m.pid || ""),
+        dirName,
+        s: Number(m.s) || 0,
+      };
     });
     await appendLog(
       "info",
@@ -1071,6 +1107,17 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     searchExistingMovies(String(msg.title || ""), String(msg.code || ""))
       .then(sendResponse)
       .catch((e) => sendResponse({ ok: false, error: String(e && e.message ? e.message : e) }));
+    return true;
+  }
+
+  // 内容脚本请求移除 115 文件/目录（弹框「115结果」标签页）
+  if (msg.type === "remove115Files") {
+    remove115Items(Array.isArray(msg.items) ? msg.items : [])
+      .then((r) => {
+        appendLog(r.ok ? "ok" : "error", "移除 115 文件：" + (r.ok ? "成功 " + r.removed + " 个" : "失败：" + r.error_msg));
+        sendResponse(r);
+      })
+      .catch((e) => sendResponse({ ok: false, error_msg: String(e && e.message ? e.message : e) }));
     return true;
   }
 

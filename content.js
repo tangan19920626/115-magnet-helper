@@ -929,6 +929,40 @@
     .m115-toolbtn:hover { border-color: #1677ff; color: #1677ff; }
     .m115-toolbtn.danger { color: #cf1322; }
     .m115-toolbtn.danger:hover { border-color: #cf1322; color: #cf1322; }
+    .m115-tabs {
+      display: flex; gap: 4px;
+      padding: 8px 14px 0;
+      border-bottom: 1px solid #e5e6eb;
+      background: #fff;
+    }
+    .m115-tab {
+      border: none; background: none;
+      padding: 6px 12px; margin-bottom: -1px;
+      font-size: 13px; color: #4e5969;
+      cursor: pointer;
+      border-bottom: 2px solid transparent;
+    }
+    .m115-tab:hover { color: #1677ff; }
+    .m115-tab.active { color: #1677ff; border-bottom-color: #1677ff; font-weight: 600; }
+    .m115-exbar {
+      display: flex; align-items: center; justify-content: space-between;
+      gap: 8px; padding: 4px 16px 8px;
+    }
+    .m115-extitle { flex: 1; min-width: 0; font-size: 12px; color: #4e5969; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .m115-removeall {
+      flex: 0 0 auto;
+      border: none; border-radius: 6px;
+      padding: 5px 10px;
+      background: #f53f3f; color: #fff;
+      font-size: 12px; font-weight: 600; cursor: pointer;
+    }
+    .m115-removeall:hover { background: #d9342b; }
+    .m115-removeall:disabled { background: #b1b3b8; cursor: not-allowed; }
+    .m115-btn.danger { background: #f53f3f; }
+    .m115-btn.danger:hover { background: #d9342b; }
+    .m115-panel.m115-tab-exists .m115-pagetitle,
+    .m115-panel.m115-tab-exists .m115-exists,
+    .m115-panel.m115-tab-exists .m115-imageinfo { display: none !important; }
     .m115-logrow {
       display: flex; gap: 10px;
       padding: 7px 16px;
@@ -1038,7 +1072,10 @@
   const existsEl = h("div", { class: "m115-exists", style: "display:none" });
   const imageInfoEl = h("div", { class: "m115-imageinfo" });
   const body = h("div", { class: "m115-body" });
-  panel.append(header, pageTitleEl, existsEl, imageInfoEl, body);
+  const tabMagBtn = h("button", { class: "m115-tab active", text: "磁力链接" });
+  const tabExistsBtn = h("button", { class: "m115-tab", text: "115结果" });
+  const tabBar = h("div", { class: "m115-tabs" }, tabMagBtn, tabExistsBtn);
+  panel.append(header, tabBar, pageTitleEl, existsEl, imageInfoEl, body);
 
   // 提示气泡
   const toast = h("div", { class: "m115-toast" });
@@ -1059,6 +1096,9 @@
   // 最近一次渲染的数据（用于从日志视图返回时恢复）
   let lastRender = { items: [], title: "", imageUrl: "", imageName: "" };
   let logMode = false; // 当前是否处于日志视图
+  let activeTab = "mag"; // 当前标签页："mag"=磁力链接，"exists"=115结果
+  // 最近一次 115 查重结果（用于「115结果」标签页）
+  let lastExists = { ok: false, code: "", exists: false, matches: [] };
 
   /* ================= 交互逻辑 ================= */
 
@@ -1147,6 +1187,154 @@
       body.appendChild(row);
     }
   }
+
+  /* ================= 「115结果」标签页（番号匹配的 115 文件/目录，支持移除） ================= */
+
+  /** 更新「115结果」标签文字（带匹配数量） */
+  function updateExistsTabLabel() {
+    const n = lastExists.ok ? (lastExists.matches || []).length : 0;
+    tabExistsBtn.textContent = "115结果" + (n ? " (" + n + ")" : "");
+  }
+
+  /** 从本地匹配列表移除一项 */
+  function dropExistsMatch(m) {
+    lastExists.matches = (lastExists.matches || []).filter(
+      (x) => !(x.fid === m.fid && x.pid === m.pid)
+    );
+    lastExists.exists = lastExists.matches.length > 0;
+    updateExistsTabLabel();
+  }
+
+  /** 移除单个 115 文件/目录 */
+  async function removeExistsItem(m, btn) {
+    if (btn.disabled) return;
+    btn.disabled = true;
+    btn.textContent = "移除中…";
+    let res = null;
+    try {
+      res = await sendMessage({ type: "remove115Files", items: [{ pid: m.pid, fid: m.fid }] });
+    } catch (e) {
+      res = null;
+    }
+    if (res && res.ok) {
+      showToast("已从 115 移除：" + m.n, "success");
+      dropExistsMatch(m);
+      if (activeTab === "exists") renderExists();
+      sendMessage({
+        type: "logEvent",
+        msg: "移除 115 文件：" + m.n + "（fid=" + m.fid + "，pid=" + m.pid + "）",
+      }).catch(() => {});
+    } else {
+      btn.disabled = false;
+      btn.textContent = "移除";
+      const err = (res && res.error_msg) || "未知错误";
+      showToast("移除失败：" + err, "error");
+      sendMessage({ type: "logEvent", msg: "移除 115 文件失败：" + m.n + "，" + err }).catch(() => {});
+    }
+  }
+
+  /** 移除全部匹配的 115 文件/目录 */
+  async function removeAllExists(btn) {
+    const matches = (lastExists.matches || []).slice();
+    if (!matches.length) return;
+    if (!window.confirm("确定从 115 移除全部 " + matches.length + " 个文件/目录吗？")) return;
+    btn.disabled = true;
+    btn.textContent = "移除中…";
+    let res = null;
+    try {
+      res = await sendMessage({
+        type: "remove115Files",
+        items: matches.map((m) => ({ pid: m.pid, fid: m.fid })),
+      });
+    } catch (e) {
+      res = null;
+    }
+    if (res && res.ok) {
+      lastExists.matches = [];
+      lastExists.exists = false;
+      updateExistsTabLabel();
+      if (activeTab === "exists") renderExists();
+      showToast("已从 115 移除全部 " + matches.length + " 个", "success");
+      sendMessage({
+        type: "logEvent",
+        msg: "移除全部 115 文件：" + matches.length + " 个（番号 " + (lastExists.code || "") + "）",
+      }).catch(() => {});
+    } else {
+      btn.disabled = false;
+      btn.textContent = "移除全部";
+      const err = (res && res.error_msg) || "未知错误";
+      showToast("移除全部失败：" + err, "error");
+      sendMessage({ type: "logEvent", msg: "移除全部 115 文件失败：" + err }).catch(() => {});
+    }
+  }
+
+  /** 渲染「115结果」标签页列表（番号匹配的文件/目录） */
+  function renderExists() {
+    if (activeTab !== "exists") return;
+    body.textContent = "";
+    const code = lastExists.code || "";
+    const matches = lastExists.matches || [];
+    countEl.textContent = "115 结果 " + matches.length + " 条";
+    if (!lastExists.ok) {
+      body.appendChild(h("div", { class: "m115-empty", text: "正在查询 115…" }));
+      return;
+    }
+    if (!matches.length) {
+      body.appendChild(
+        h("div", { class: "m115-empty", text: "115 中未找到以番号 " + (code || "?") + " 开头的结果" })
+      );
+      return;
+    }
+    // 顶部：移除全部
+    const removeAllBtn = h("button", { class: "m115-removeall", text: "移除全部" });
+    removeAllBtn.addEventListener("click", () => removeAllExists(removeAllBtn));
+    const bar = h(
+      "div",
+      { class: "m115-exbar" },
+      h("span", { class: "m115-extitle", text: "番号 " + code + " 在 115 中的结果（" + matches.length + " 条）" }),
+      removeAllBtn
+    );
+    body.appendChild(bar);
+    for (const m of matches) {
+      const rmBtn = h("button", { class: "m115-btn danger", text: "移除" });
+      const sub = (m.isDir ? "📁 目录" : "📄 文件") + (m.dirName && !m.isDir ? " · 位于「" + m.dirName + "」" : "");
+      const row = h(
+        "div",
+        { class: "m115-row" },
+        h(
+          "div",
+          { class: "m115-info" },
+          h("div", { class: "m115-name", title: m.n, text: m.n }),
+          h("span", { class: "m115-size", text: sub })
+        ),
+        rmBtn
+      );
+      rmBtn.addEventListener("click", () => removeExistsItem(m, rmBtn));
+      body.appendChild(row);
+    }
+  }
+
+  /** 切换标签页："mag"=磁力链接，"exists"=115结果 */
+  function switchTab(tab) {
+    activeTab = tab;
+    tabMagBtn.className = "m115-tab" + (tab === "mag" ? " active" : "");
+    tabExistsBtn.className = "m115-tab" + (tab === "exists" ? " active" : "");
+    if (logMode) {
+      logMode = false;
+      headerTitleEl.textContent = "磁力链接分析";
+      logBtn.textContent = "日志";
+      clearLogBtn.style.display = "none";
+    }
+    panel.classList.toggle("m115-tab-exists", tab === "exists");
+    if (tab === "mag") {
+      render(lastRender.items, lastRender.title, lastRender.imageUrl, lastRender.imageName);
+    } else {
+      renderExists();
+    }
+  }
+
+  tabMagBtn.addEventListener("click", () => switchTab("mag"));
+  tabExistsBtn.addEventListener("click", () => switchTab("exists"));
 
   /**
    * 转存：通知后台添加离线任务；
@@ -1339,6 +1527,11 @@
     headerTitleEl.textContent = "磁力链接分析";
     logBtn.textContent = "日志";
     clearLogBtn.style.display = "none";
+    if (activeTab === "exists") {
+      // 当前在「115结果」标签页 → 恢复该列表
+      renderExists();
+      return;
+    }
     // 切回分析视图时重新分析（可能期间短评链接已加载/页面动态内容已变化），避免显示旧列表
     const items = analyzePage();
     lastRender.items = items;
@@ -1386,6 +1579,14 @@
     }
     if (res && res.ok) {
       const code = res.searchValue || "";
+      // 记录匹配结果供「115结果」标签页使用
+      lastExists = {
+        ok: true,
+        code,
+        exists: !!res.exists,
+        matches: Array.isArray(res.matches) ? res.matches : [],
+      };
+      updateExistsTabLabel();
       existsEl.style.display = "";
       if (res.exists) {
         existsEl.className = "m115-exists exists";
@@ -1394,6 +1595,8 @@
         existsEl.className = "m115-exists missing";
         existsEl.textContent = "番号" + code + "未保存";
       }
+      // 当前正停留在「115结果」标签页 → 刷新列表
+      if (activeTab === "exists" && panelOpen) renderExists();
     } else if (res && !res.ok) {
       sendMessage({ type: "logEvent", msg: "115查重失败：" + (res.error || "未知错误") }).catch(() => {});
     }
@@ -1489,6 +1692,11 @@
     lastAnalysis = { title, imageUrl, imageName, referer: location.href };
     const items = analyzePage();
     lastRender = { items, title, imageUrl, imageName };
+    // 每次点击「分析」默认回到「磁力链接」标签页
+    activeTab = "mag";
+    tabMagBtn.className = "m115-tab active";
+    tabExistsBtn.className = "m115-tab";
+    panel.classList.remove("m115-tab-exists");
     render(items, title, imageUrl, imageName);
     openPanel();
     refreshCookieStatus();
@@ -1571,7 +1779,7 @@
     const list = items || analyzePage();
     lastRender.items = list;
     if (!panelOpen || logMode) return list;
-    render(list, lastRender.title, lastRender.imageUrl, lastRender.imageName);
+    if (activeTab === "mag") render(list, lastRender.title, lastRender.imageUrl, lastRender.imageName);
     return list;
   }
   const dynamicObserver = new MutationObserver((mutations) => {
