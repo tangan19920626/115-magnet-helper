@@ -937,6 +937,22 @@ async function searchExistingMovies(title, code) {
   }
 }
 
+/**
+ * 后台代取 HTML（内容脚本被 CSP 拦截时兜底，如短评页 /reviews/lastest）
+ * GET 并携带当前登录 Cookie；返回 { ok, html?, error? }
+ */
+async function fetchHtmlForContent(url) {
+  try {
+    if (!/^https?:\/\//i.test(url || "")) return { ok: false, error: "URL 非法" };
+    const resp = await fetch(url, { credentials: "include" });
+    const html = await resp.text();
+    if (!resp.ok) return { ok: false, error: "HTTP " + resp.status };
+    return { ok: true, html };
+  } catch (e) {
+    return { ok: false, error: e && e.message ? e.message : String(e) };
+  }
+}
+
 /* ================= 消息处理 ================= */
 
 async function handleTransferMagnet(msg, sender) {
@@ -1053,6 +1069,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   if (msg.type === "searchExisting") {
     searchExistingMovies(String(msg.title || ""), String(msg.code || ""))
+      .then(sendResponse)
+      .catch((e) => sendResponse({ ok: false, error: String(e && e.message ? e.message : e) }));
+    return true;
+  }
+
+  // 内容脚本请求短评 HTML 失败时的后台兜底（CSP/CORS 场景），如 /reviews/lastest
+  if (msg.type === "fetchHtml") {
+    fetchHtmlForContent(String(msg.url || ""))
       .then(sendResponse)
       .catch((e) => sendResponse({ ok: false, error: String(e && e.message ? e.message : e) }));
     return true;

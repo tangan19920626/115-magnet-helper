@@ -130,7 +130,8 @@
     const dn = getParam(href, "dn");
     if (dn) return dn;
     const text = (a.textContent || "").trim().replace(/\s+/g, " ");
-    if (text) return text;
+    // 链接文本若本身就是 magnet/ed2k URL（如短评里只贴了链接），不作为名称
+    if (text && !/^(magnet:|ed2k:)/i.test(text)) return text;
     return "未知名称";
   }
 
@@ -530,42 +531,166 @@
     return found;
   }
 
-  /** 分析页面中所有下载链接（magnet/ed2k：标准锚点 + 文本/属性/容器 + 同源 iframe），按大小从大到小排序 */
+  /** 从一条链接解析出列表项（名称/大小/日期/字节数） */
+  function buildItem(href, el) {
+    href = String(href || "").trim();
+    if (!href) return null;
+    const type = /^magnet:/i.test(href) ? "magnet" : /^ed2k:/i.test(href) ? "ed2k" : "";
+    if (!type) return null;
+    const sizeText = extractSize(href, el, type);
+    const xl = type === "magnet" ? getParam(href, "xl") : null;
+    return {
+      url: href,
+      name: extractName(href, el, type),
+      size: sizeText,
+      date: extractDate(el),
+      bytes: xl && /^\d+$/.test(xl) ? parseInt(xl, 10) : parseSizeBytes(sizeText),
+    };
+  }
+
+  /** 从文档（页面 / DOMParser 解析出的评论 HTML / iframe）收集所有下载链接 */
+  function collectLinksFromDoc(doc) {
+    const finds = [];
+    // 1) 标准锚点链接
+    for (const p of LINK_PREFIXES) {
+      for (const a of doc.querySelectorAll('a[href^="' + p + '" i]')) {
+        finds.push({ href: a.getAttribute("href"), el: a });
+      }
+    }
+    // 2) 文本节点中的链接
+    for (const it of extractTextLinks(doc)) finds.push({ href: it.url, el: it.el });
+    // 3) data-* 属性中的链接
+    for (const it of extractAttrLinks(doc)) finds.push({ href: it.url, el: it.el });
+    // 4) 容器 textContent 中的链接（URL 被标签拆开时）
+    for (const it of extractContainerLinks(doc)) finds.push({ href: it.url, el: it.el });
+    return finds;
+  }
+
+  /* ================= 短评/评论区的磁力链接（不在当前 DOM，需 GET /reviews/lastest） ================= */
+
+  // 短评内容需请求「当前页面地址 + /reviews/lastest」获取（如 javdb.com/v/pkkrk → /v/pkkrk/reviews/lastest）
+  let reviewCache = { url: "", items: [], loading: false, loaded: false };
+  const MAX_REVIEW_PAGES = 5;
+
+  /** 当前页面对应的短评分页地址 */
+  function reviewUrlForPage() {
+    const m = location.pathname.match(/^(\/v\/[^/]+)/);
+    if (m) return location.origin + m[1] + "/reviews/lastest";
+    return "";
+  }
+
+  /** 请求短评页面 HTML（内容脚本同源请求；被拦截时转后台兜底） */
+  async function fetchHtmlMaybe(url) {
+    try {
+      const resp = await fetch(url, { credentials: "include" });
+      if (resp.ok) return await resp.text();
+    } catch (e) {
+      /* 走后台兜底 */
+    }
+    try {
+      const r = await sendMessage({ type: "fetchHtml", url });
+      if (r && r.ok && typeof r.html === "string") return r.html;
+      sendMessage({
+        type: "logEvent",
+        msg: "短评页面获取失败：" + ((r && r.error) || "未知错误") + "（" + url + "）",
+      }).catch(() => {});
+    } catch (e) {
+      /* ignore */
+    }
+    return "";
+  }
+
+  /** 从短评 HTML 中解析所有磁力链接（翻页最多 MAX_REVIEW_PAGES 页） */
+  async function fetchReviewItems(baseUrl) {
+    const seen = new Set();
+    const items = [];
+    let url = baseUrl;
+    let ok = false;
+    for (let page = 0; page < MAX_REVIEW_PAGES && url; page++) {
+      const html = await fetchHtmlMaybe(url);
+      if (!html) break;
+      ok = true;
+      let doc = null;
+      try {
+        doc = new DOMParser().parseFromString(html, "text/html");
+      } catch (e) {
+        break;
+      }
+      if (!doc) break;
+      for (const { href, el } of collectLinksFromDoc(doc)) {
+        const h = String(href || "").trim();
+        if (!h) continue;
+        // 短评内部按完整链接去重：同一 ed2k 哈希但文件名不同的链接要分别展示
+        if (seen.has(h)) continue;
+        seen.add(h);
+        const it = buildItem(h, el);
+        if (it) {
+          it.fromReview = true; // 标记来源：短评
+          items.push(it);
+        }
+      }
+      // 下一页（a.pagination-next）
+      let nextHref = "";
+      try {
+        const next = doc.querySelector("a.pagination-next[href]");
+        if (next) nextHref = next.getAttribute("href") || "";
+      } catch (e) {
+        /* ignore */
+      }
+      url = nextHref ? new URL(nextHref, url).href : "";
+    }
+    return { ok, items };
+  }
+
+  /** 加载短评中的磁力链接（缓存；弹框打开时自动刷新列表） */
+  async function loadReviewLinks() {
+    const url = reviewUrlForPage();
+    if (!url) return;
+    if (reviewCache.loading) return;
+    if (reviewCache.url === url && reviewCache.loaded) return; // 已缓存（含 0 条结果）
+    // 失败后 10 秒内不重复请求（弹框打开期间定时器会自动重试）
+    if (reviewCache.failedAt && Date.now() - reviewCache.failedAt < 10000) return;
+    reviewCache = { url, items: [], loading: true, loaded: false, failedAt: 0 };
+    const r = await fetchReviewItems(url);
+    if (!r.ok) {
+      // 失败：不缓存结果，记录时间用于冷却重试
+      reviewCache = { url: "", items: [], loading: false, loaded: false, failedAt: Date.now() };
+      return;
+    }
+    reviewCache = { url, items: r.items, loading: false, loaded: true, failedAt: 0 };
+    sendMessage({
+      type: "logEvent",
+      msg: "短评磁力链接解析：" + r.items.length + " 个（" + url + "）",
+    }).catch(() => {});
+    // 弹框已打开：刷新列表（日志视图下只更新缓存，切回分析视图时会重新分析）
+    if (panelOpen) {
+      const list = refreshAnalysis();
+      const rc = list ? list.filter((it) => it.fromReview).length : 0;
+      const rn = r.items.map((it) => it.name || it.url).slice(0, 8).join(" | ");
+      sendMessage({
+        type: "logEvent",
+        msg:
+          "短评链接已并入列表：共 " + (list ? list.length : 0) + " 条（其中短评 " + rc + " 条；短评内容：" +
+          (rn || "无") + "）",
+      }).catch(() => {});
+    }
+  }
+
+  /** 分析页面中所有下载链接（本页 + 短评缓存），按大小从大到小排序 */
   function analyzePage() {
     const items = [];
     const seen = new Set();
-    const addItem = (href, a) => {
-      href = String(href || "").trim();
-      if (!href) return;
-      const type = /^magnet:/i.test(href) ? "magnet" : /^ed2k:/i.test(href) ? "ed2k" : "";
-      if (!type) return;
-      const key = keyOf(href);
+    const addItem = (href, el) => {
+      const it = buildItem(href, el);
+      if (!it) return;
+      const key = keyOf(it.url);
       if (seen.has(key)) return;
       seen.add(key);
-      const sizeText = extractSize(href, a, type);
-      const xl = type === "magnet" ? getParam(href, "xl") : null;
-      items.push({
-        url: href,
-        name: extractName(href, a, type),
-        size: sizeText,
-        date: extractDate(a),
-        bytes: xl && /^\d+$/.test(xl) ? parseInt(xl, 10) : parseSizeBytes(sizeText),
-      });
+      items.push(it);
     };
 
     const scanDoc = (doc) => {
-      // 1) 标准锚点链接
-      for (const p of LINK_PREFIXES) {
-        for (const a of doc.querySelectorAll('a[href^="' + p + '" i]')) {
-          addItem(a.getAttribute("href"), a);
-        }
-      }
-      // 2) 文本节点中的链接
-      for (const { url, el } of extractTextLinks(doc)) addItem(url, el);
-      // 3) data-* 属性中的链接
-      for (const { url, el } of extractAttrLinks(doc)) addItem(url, el);
-      // 4) 容器 textContent 中的链接（URL 被标签拆开时）
-      for (const { url, el } of extractContainerLinks(doc)) addItem(url, el);
+      for (const { href, el } of collectLinksFromDoc(doc)) addItem(href, el);
     };
 
     scanDoc(document);
@@ -578,6 +703,20 @@
         continue;
       }
       if (doc) scanDoc(doc);
+    }
+
+    // 合并已加载的短评磁力链接（来自 /reviews/lastest）
+    // 短评中的链接一律作为独立条目展示（用户要求）；只有完整链接与页面已有条目
+    // 完全相同时，才给原条目打上「短评」标记、不重复添加
+    if (reviewCache.items && reviewCache.items.length) {
+      for (const it of reviewCache.items) {
+        const same = items.find((x) => x.url === it.url);
+        if (same) {
+          same.fromReview = true;
+          continue;
+        }
+        items.push(it);
+      }
     }
 
     items.sort((a, b) => b.bytes - a.bytes); // 从大到小；未知(-1)沉底
@@ -824,6 +963,12 @@
       font-size: 12px; color: #4e5969;
       background: #f2f3f5; border-radius: 4px; padding: 1px 8px;
     }
+    .m115-tag {
+      display: inline-block; margin-right: 5px; padding: 0 6px;
+      font-size: 11px; line-height: 18px; font-weight: 600;
+      color: #fff; background: #ff7a00; border-radius: 4px;
+      vertical-align: 1px;
+    }
     .m115-date {
       display: inline-block; margin-top: 3px; margin-left: 6px;
       font-size: 12px; color: #4e5969;
@@ -979,12 +1124,20 @@
       body.appendChild(h("div", { class: "m115-empty", text: "无资源" }));
       return;
     }
-    countEl.textContent = "共发现 " + items.length + " 个磁力链接（按大小排序）";
+    const reviewCount = items.filter((it) => it.fromReview).length;
+    countEl.textContent =
+      "共发现 " + items.length + " 个磁力链接（按大小排序" +
+      (reviewCount ? "，其中短评 " + reviewCount + " 条" : "") + "）";
     for (const it of items) {
       const info = h(
         "div",
         { class: "m115-info" },
-        h("div", { class: "m115-name", title: it.name, text: it.name }),
+        h(
+          "div",
+          { class: "m115-name", title: it.name },
+          it.fromReview ? h("span", { class: "m115-tag", text: "短评" }) : null,
+          document.createTextNode(it.name)
+        ),
         h("span", { class: "m115-size", text: it.size }),
         it.date ? h("span", { class: "m115-date", text: "📅 " + it.date }) : null
       );
@@ -1186,7 +1339,12 @@
     headerTitleEl.textContent = "磁力链接分析";
     logBtn.textContent = "日志";
     clearLogBtn.style.display = "none";
-    render(lastRender.items, lastRender.title, lastRender.imageUrl, lastRender.imageName);
+    // 切回分析视图时重新分析（可能期间短评链接已加载/页面动态内容已变化），避免显示旧列表
+    const items = analyzePage();
+    lastRender.items = items;
+    render(items, lastRender.title, lastRender.imageUrl, lastRender.imageName);
+    const rc = items.filter((it) => it.fromReview).length;
+    sendMessage({ type: "logEvent", msg: "切回分析视图：共 " + items.length + " 条（其中短评 " + rc + " 条）" }).catch(() => {});
   }
 
   logBtn.addEventListener("click", () => {
@@ -1335,6 +1493,7 @@
     openPanel();
     refreshCookieStatus();
     checkMovieExists(title); // 查重：115 中是否已存在该影片
+    loadReviewLinks(); // 异步解析短评（/reviews/lastest）中的磁力链接，完成后自动刷新列表
     // 上报分析日志
     const siteCands = getSiteSpecificTitleCandidates();
     sendMessage({
@@ -1344,7 +1503,8 @@
         "，站点标题候选=" + (siteCands.join(" | ") || "无") +
         "，图片=" + (imageUrl || "未检测到") +
         "，原始文件名=" + (imageName || "无") +
-        "，磁力链接=" + items.length + "个",
+        "，磁力链接=" + items.length + "个" +
+        "（其中短评 " + items.filter((it) => it.fromReview).length + " 条）",
     }).catch(() => {});
   });
 
@@ -1369,6 +1529,9 @@
 
   // 页面加载后自动预热一次 115 Cookie（失败静默，不影响使用）
   sendMessage({ type: "get115Cookies" }).catch(() => {});
+
+  // 预加载短评（/reviews/lastest）中的磁力链接，供「分析」弹框直接展示
+  loadReviewLinks();
 
   // 页面加载完成后立刻分析并查重（用户规范）：
   // 已存在 → 红底「番号xxx已存在[于xxx中]」；未保存 → 蓝底「番号xxx未保存」；
@@ -1405,10 +1568,11 @@
   // 弹框打开时自动重新分析并刷新列表，识别新出现的 magnet/ed2k 链接
   let refreshTimer = null;
   function refreshAnalysis(items) {
-    if (!panelOpen || logMode) return;
     const list = items || analyzePage();
     lastRender.items = list;
+    if (!panelOpen || logMode) return list;
     render(list, lastRender.title, lastRender.imageUrl, lastRender.imageName);
+    return list;
   }
   const dynamicObserver = new MutationObserver((mutations) => {
     for (const m of mutations) {
@@ -1445,6 +1609,11 @@
     if (location.href !== lastUrl) {
       lastUrl = location.href;
       checkMovieExists(getContentTitle());
+      // SPA 地址变化（可能切换了影片/页面）→ 清空旧短评缓存后重新解析
+      if (reviewCache.url && reviewCache.url !== reviewUrlForPage()) {
+        reviewCache = { url: "", items: [], loading: false, loaded: false, failedAt: 0 };
+      }
+      loadReviewLinks(); // 新页面 → 重新解析短评中的磁力链接
       (async () => {
         try {
           const title = getContentTitle();
@@ -1469,6 +1638,7 @@
     }
     // 弹框打开时：链接集合变化 → 刷新列表
     if (panelOpen && !logMode) {
+      loadReviewLinks(); // 确保短评链接已加载（已缓存/请求中会直接返回）
       const items = analyzePage();
       const sig = items.map((it) => it.url).join("\n");
       if (sig !== lastLinksSignature) {

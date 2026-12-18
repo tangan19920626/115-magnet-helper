@@ -32,6 +32,13 @@
      页面切换标签、SPA 导航、AJAX 等新加载的 magnet/ed2k 链接都会自动进入列表；
    - **多方式提取**：标准 `<a href>` 锚点 + 文本节点 + `data-clipboard-text` 等属性 +
      容器 textContent（URL 被标签拆开时也能拼出）+ 同源 iframe；
+   - **短评/评论区磁力链接**：短评内容不在当前页面 DOM 中，扩展会 GET
+     「当前页面地址 + `/reviews/lastest`」（如 `https://javdb.com/v/pkkrk/reviews/lastest`），
+     解析返回 HTML 中的 `<dt class="review-item">`（`<p>ed2k://...` / `magnet:?xt=...`）
+     并自动跟随 `a.pagination-next`（最多 5 页）；内容脚本被 CSP 拦截时转由后台代取。
+     解析结果与页面磁力链接合并、去重、按大小排序（短评的日期取自评论时间）；
+     弹框中**短评来源的磁力链接带橙色「短评」标签**，计数栏显示「其中短评 N 条」，
+     日志还会记录「短评链接已并入列表：共 N 条（其中短评 M 条）」便于确认合并结果；
    - 标题候选会**排除下载链接（magnet/ed2k）相关文本**，避免 ed2k 磁力被当成标题；
    - 无下载链接时弹框提示 **无资源**；
 3. **转存**：点击「转存」后：
