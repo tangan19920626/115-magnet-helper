@@ -290,6 +290,66 @@ async function addTaskUrl(magnetUrl) {
   }
 }
 
+/**
+ * 解析 magnet 链接的 BTIH 作为 info_hash 兜底（40 位十六进制或 32 位 base32）
+ */
+function infohashFromMagnet(url) {
+  const s = String(url || "");
+  const m = s.match(/urn:btih:([0-9a-fA-F]{40})/i);
+  if (m) return m[1].toLowerCase();
+  const b = s.match(/urn:btih:([A-Z2-7]{32})/i);
+  if (b) {
+    const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    let bits = "";
+    for (const ch of b[1].toUpperCase()) {
+      const idx = alphabet.indexOf(ch);
+      if (idx < 0) return "";
+      bits += idx.toString(2).padStart(5, "0");
+    }
+    let hex = "";
+    for (let i = 0; i + 4 <= bits.length; i += 4) {
+      hex += parseInt(bits.slice(i, i + 4), 2).toString(16);
+    }
+    return hex.slice(0, 40);
+  }
+  return "";
+}
+
+/**
+ * 删除离线下载任务（用户规范）
+ * POST https://clouddownload.115.com/web/?ac=task_del
+ * 参数：sign / time / uid（来自 getLixianAuth）、flag=0、hash[0]=<info_hash>
+ */
+async function deleteOfflineTask(infoHash) {
+  try {
+    if (!infoHash) return { ok: false, error_msg: "缺少 info_hash" };
+    const auth = await getLixianAuth();
+    if (!auth.uid) {
+      return { ok: false, error_msg: "未获取到115用户UID（请确认已登录115.com）" };
+    }
+    const body = new URLSearchParams();
+    body.append("sign", auth.sign);
+    body.append("time", auth.time);
+    body.append("uid", auth.uid);
+    body.append("flag", "0");
+    body.append("hash[0]", infoHash);
+    const json = await requestJson("https://clouddownload.115.com/web/?ac=task_del", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8" },
+      body: body.toString(),
+    });
+    const state = json && json.state;
+    const success = state === true || state === 1 || state === "1" || state === "true";
+    return {
+      ok: success,
+      error_msg: success ? "" : ((json && json.error_msg) || (json && json.error) || "未知错误"),
+      data: json,
+    };
+  } catch (e) {
+    return { ok: false, error_msg: e && e.message ? e.message : String(e) };
+  }
+}
+
 /* ================= 图片：保存到本地 + 上传到 115 ================= */
 
 /**
@@ -426,10 +486,46 @@ async function uploadImageTo115(dirCid, filename, bytesBase64) {
     if (!upResp.ok) {
       throw new Error("文件上传失败（HTTP " + upResp.status + "）：" + upText.slice(0, 200));
     }
-    return { ok: true, name };
+    // 上传响应里可能带文件 id / 文件名，取出用于后续重命名（避免列表查询延迟导致找不到）
+    const upInfo = extractUploadInfo(upText);
+    return { ok: true, name, fileId: upInfo.fileId, fileName: upInfo.fileName, response: String(upText || "").slice(0, 300) };
   } catch (e) {
     return { ok: false, error_msg: e && e.message ? e.message : String(e) };
   }
+}
+
+/** 从上传回调响应中尽量提取文件 id / 文件名（兼容 JSON 与键值片段） */
+function extractUploadInfo(text) {
+  const info = { fileId: "", fileName: "" };
+  const s = String(text || "").trim();
+  if (!s) return info;
+  try {
+    const j = JSON.parse(s);
+    const visit = (o, depth) => {
+      if (!o || typeof o !== "object" || depth > 4) return;
+      for (const [k, v] of Object.entries(o)) {
+        if (v && typeof v === "object") {
+          visit(v, depth + 1);
+        } else if (typeof v === "string" || typeof v === "number") {
+          const key = k.toLowerCase();
+          if (!info.fileId && (key === "file_id" || key === "fid")) info.fileId = String(v);
+          if (!info.fileName && (key === "file_name" || key === "filename" || key === "name")) {
+            info.fileName = String(v);
+          }
+        }
+      }
+    };
+    visit(j, 0);
+    if (!info.fileId) {
+      const m = s.match(/"(?:file_id|fid)"\s*:\s*"?([0-9A-Za-z_-]+)"?/i);
+      if (m) info.fileId = m[1];
+    }
+  } catch (e) {
+    // 非 JSON：尝试从文本片段中匹配 file_id / fid
+    const m = s.match(/(?:file_id|fid)["'=:\s]+([0-9A-Za-z_-]{6,})/i);
+    if (m) info.fileId = m[1];
+  }
+  return info;
 }
 
 /* ================= 文件列表 / 目录 / 重命名 ================= */
@@ -632,23 +728,78 @@ async function remove115Items(items) {
 
 /**
  * 图片上传成功后，把刚上传的图片重命名为页面标题（115 会保留原扩展名）。
- * 先在目录中按原始文件名找到刚上传的图片，再调用 batch_rename。
- * 返回 { ok, name?, error_msg? }
+ * 容错策略（上传成功后列表可能延迟/被改名导致找不到）：
+ *  1) 上传响应带文件 id → 直接按 id 重命名；
+ *  2) 轮询目录列表（最多 6 次），按「精确名称 → 忽略大小写 → 名称前缀（115 可能改名）→
+ *     上传前不存在的新文件（beforeIds 比对）」逐级匹配；
+ * 返回 { ok, name?, fid?, error_msg? }
  */
-async function renameImageInDir(dirCid, originalName, pageTitle) {
+async function renameImageInDir(dirCid, originalName, pageTitle, opts) {
+  opts = opts || {};
   try {
     if (!originalName) return { ok: false, error_msg: "图片原始文件名为空" };
-    const items = await listFiles(dirCid);
-    const uploaded = items.find((it) => !it.isDir && it.n === originalName);
+    const extMatch = String(originalName).match(/(\.[^.\\/]+)$/);
+    const baseName = String(originalName).replace(/\.[^.\\/]+$/, "");
+    const buildBase = (n) => {
+      let base = sanitizeFileName(pageTitle || "未命名");
+      const m = String(n || "").match(/(\.[^.\\/]+)$/);
+      if (m && base.toLowerCase().endsWith(m[1].toLowerCase())) {
+        base = base.slice(0, -m[1].length); // 标题已带相同扩展名时去掉，避免双扩展名
+      }
+      return sanitizeFileName(base);
+    };
+
+    // 1) 上传响应带文件 id → 直接重命名（最可靠）
+    if (opts.fileId) {
+      const base = buildBase(originalName);
+      const r = await renameFile(opts.fileId, base);
+      if (r.ok) return { ok: true, name: base, fid: opts.fileId };
+      // 失败（如 id 不可用）则继续走列表查找
+    }
+
+    // 2) 轮询目录列表（上传后 115 列表可能延迟）
+    const MAX_TRY = 6;
+    let uploaded = null;
+    for (let attempt = 1; attempt <= MAX_TRY; attempt++) {
+      let items = [];
+      try {
+        items = await listFiles(dirCid);
+      } catch (e) {
+        items = [];
+      }
+      // a) 精确名称
+      uploaded = items.find((it) => !it.isDir && it.n === originalName);
+      // b) 忽略大小写
+      if (!uploaded) {
+        uploaded = items.find(
+          (it) => !it.isDir && String(it.n).toLowerCase() === String(originalName).toLowerCase()
+        );
+      }
+      // c) 名称前缀相同（115 可能把重名文件改成 "xxx(1).jpg"）
+      if (!uploaded && baseName) {
+        uploaded = items.find(
+          (it) => !it.isDir && String(it.n).toLowerCase().indexOf(baseName.toLowerCase()) === 0
+        );
+      }
+      // d) 上传前不存在的新文件（最可靠兜底）
+      if (!uploaded && opts.beforeIds && opts.beforeIds.size) {
+        uploaded = items.find(
+          (it) =>
+            !it.isDir &&
+            !opts.beforeIds.has(it.fid) &&
+            (!extMatch || String(it.n).toLowerCase().endsWith(extMatch[1].toLowerCase()))
+        );
+      }
+      if (uploaded) break;
+      if (attempt < MAX_TRY) await sleep(attempt === 1 ? 800 : 1500);
+    }
     if (!uploaded) {
-      return { ok: false, error_msg: "未在目录中找到刚上传的图片「" + originalName + "」" };
+      return {
+        ok: false,
+        error_msg: "未在目录中找到刚上传的图片「" + originalName + "」（列表已重试 " + MAX_TRY + " 次）",
+      };
     }
-    let base = sanitizeFileName(pageTitle || "未命名");
-    const m = String(uploaded.n || "").match(/(\.[^.\\/]+)$/);
-    if (m && base.toLowerCase().endsWith(m[1].toLowerCase())) {
-      base = base.slice(0, -m[1].length); // 标题已带相同扩展名时去掉，避免双扩展名
-    }
-    base = sanitizeFileName(base);
+    const base = buildBase(uploaded.n || originalName);
     const r = await renameFile(uploaded.fid, base);
     return r.ok ? { ok: true, name: base, fid: uploaded.fid } : { ok: false, error_msg: r.error_msg };
   } catch (e) {
@@ -708,11 +859,15 @@ function extractTaskInfo(json) {
   try {
     const d = json && json.data;
     const t = (d && (d.tasks && d.tasks[0])) || (d && d.task) || null;
-    const src = t || d || json;
-    return {
-      infohash: src && (src.infohash || src.info_hash) ? String(src.infohash || src.info_hash) : "",
-      name: src && src.name ? String(src.name) : "",
-    };
+    const candidates = [t, d, json].filter((x) => x && typeof x === "object");
+    let infohash = "";
+    let name = "";
+    for (const src of candidates) {
+      if (!infohash && (src.infohash || src.info_hash)) infohash = String(src.infohash || src.info_hash);
+      if (!name && src.name) name = String(src.name);
+      if (infohash && name) break;
+    }
+    return { infohash, name };
   } catch (e) {
     return { infohash: "", name: "" };
   }
@@ -1019,7 +1174,7 @@ async function handleTransferMagnet(msg, sender) {
   }
 
   // 1) 添加任务 + 图片处理（获取字节，不保存本地）同时进行
-  const [res, imageRes] = await Promise.all([
+  let [res, imageRes] = await Promise.all([
     addTaskUrl(magnetUrl),
     (async () => {
       if (haveBytes) return await prepareImageBytes(msg.imageName, new Uint8Array(msg.imageBytes));
@@ -1027,6 +1182,33 @@ async function handleTransferMagnet(msg, sender) {
       return { ok: false, error: "页面未检测到图片" };
     })(),
   ]);
+
+  // 任务已存在（下载失败）→ 先按 info_hash 删除旧任务，再重新添加（用户规范）
+  if (!res.ok && /已存在/.test(res.error_msg || "")) {
+    const existInfo = extractTaskInfo(res.data);
+    const h = existInfo.infohash || infohashFromMagnet(magnetUrl);
+    await appendLog(
+      "info",
+      "任务已存在（" + (res.error_msg || "") + "），准备删除旧任务：info_hash=" + (h || "未获取到")
+    );
+    if (h) {
+      const del = await deleteOfflineTask(h);
+      await appendLog(
+        del.ok ? "ok" : "error",
+        "删除旧离线任务：" + (del.ok ? "成功（hash=" + h + "）" : "失败：" + del.error_msg)
+      );
+      if (del.ok) {
+        const retry = await addTaskUrl(magnetUrl);
+        await appendLog(
+          retry.ok ? "ok" : "error",
+          "重新添加任务：" + (retry.ok ? "成功" : "失败：" + retry.error_msg)
+        );
+        res = retry;
+      }
+    } else {
+      await appendLog("error", "未获取到 info_hash，无法删除旧任务");
+    }
+  }
 
   await appendLog(res.ok ? "ok" : "error", "转存结果：" + (res.ok ? "成功" : "失败：" + (res.error_msg || "")));
   await appendLog(
@@ -1055,13 +1237,28 @@ async function handleTransferMagnet(msg, sender) {
   let imageUpload = null;
   let imageRename = null;
   if (imageRes.ok && yunDirCid) {
+    // 上传前记录目录已有文件 id，供重命名时按「新增文件」兜底匹配
+    let beforeIds = new Set();
+    try {
+      const beforeItems = await listFiles(yunDirCid);
+      beforeIds = new Set(beforeItems.map((it) => it.fid));
+    } catch (e) {
+      /* ignore */
+    }
     imageUpload = await uploadImageTo115(yunDirCid, msg.imageName || "image.jpg", imageRes.bytes);
     await appendLog(
       imageUpload.ok ? "ok" : "error",
-      "图片上传到云下载目录：" + (imageUpload.ok ? "成功（" + imageUpload.name + "，cid=" + yunDirCid + "）" : "失败：" + imageUpload.error_msg)
+      "图片上传到云下载目录：" + (imageUpload.ok ? "成功（" + imageUpload.name + "，cid=" + yunDirCid +
+        (imageUpload.fileId ? "，fid=" + imageUpload.fileId : "") + "）" : "失败：" + imageUpload.error_msg) +
+        (imageUpload.ok && imageUpload.response
+          ? "，响应=" + String(imageUpload.response).replace(/\s+/g, " ").slice(0, 160)
+          : "")
     );
     if (imageUpload.ok) {
-      imageRename = await renameImageInDir(yunDirCid, msg.imageName, pageTitle);
+      imageRename = await renameImageInDir(yunDirCid, msg.imageName, pageTitle, {
+        fileId: imageUpload.fileId || "",
+        beforeIds,
+      });
       await appendLog(
         imageRename.ok ? "ok" : "error",
         "图片重命名为标题：" + (imageRename.ok ? "成功 → " + imageRename.name : "失败：" + imageRename.error_msg)

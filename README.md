@@ -51,6 +51,10 @@
 3. **转存**：点击「转存」后：
    - 使用 115 Cookie 以 POST 调用 `https://115.com/web/lixian/?ct=lixian&ac=add_task_url` 添加离线任务，
      根据响应中的 `state` / `error_msg` 判断并提示结果；
+   - **任务已存在时自动重建**：若添加失败且 `error_msg` 含「已存在」，取响应中的 `info_hash`
+     （兜底从 magnet 的 `urn:btih:` 解析）调用
+     `POST https://clouddownload.115.com/web/?ac=task_del`（参数 `sign`/`time`/`uid` 来自
+     `ct=offline&ac=space`、`flag=0`、`hash[0]=<info_hash>`）删除旧任务，然后**重新添加**；
    - **同时**处理页面图片：站点专属优先（javdb.com 取 `div.video-meta-panel` 内的图片地址；
      javbus.com 取 `a.bigImage` 内的图片地址，相对路径拼接在 `https://www.javbus.com` 之后）——
      由**页面上下文**获取字节（显式 `Referer` = 当前页面地址，绕过防盗链 403），
@@ -59,6 +63,9 @@
      （115 自动保留扩展名）；
 4. **完成检测与处理**（后台异步，用户规范）：
    - **转存后立即**把图片上传到「云下载」目录并重命名为网页内容标题（**不等磁力下载完成**）；
+     上传后若列表暂时查不到（115 列表延迟/重名改名）：优先用上传响应里的文件 id 直接重命名，
+     否则**轮询目录列表最多 6 次**，按「精确名称 → 忽略大小写 → 名称前缀 → 上传前不存在的新文件」
+     逐级匹配（上传前记录目录已有文件 id 用于新增文件比对）；
    - **记住任务凭证**：add_task_url 响应的 `infohash`（任务凭证）与 `name`（下载文件名）；
    - **轮询任务状态**：`POST https://115.com/web/lixian/?ct=lixian&ac=task_lists`
      （参数 `page=1&stat=12` 查询下载中任务）：遍历 `task` 列表，若对象 `url` 与本次
