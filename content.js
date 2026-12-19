@@ -639,6 +639,24 @@
     return "";
   }
 
+  /**
+   * 判断短评内容（去掉磁力链接本身后）是否包含 ltx（不区分大小写，用户规范）。
+   * 链接之前或之后的文字都算（如「…大佬們的ltx: ed2k://…」或「ed2k://… ltx破解来啦」）；
+   * 磁力链接本身（URL 里的文字）不计入判断。
+   */
+  function reviewHasLtx(container, url) {
+    try {
+      if (!container || !url) return false;
+      const strip = (s) => String(s || "").replace(/[\u200b-\u200d\u2060\ufeff]/g, "");
+      let text = strip(container.textContent || "");
+      const u = strip(url);
+      if (u) text = text.split(u).join(" "); // 去掉磁力链接本身，仅检查其余内容
+      return /ltx/i.test(text);
+    } catch (e) {
+      return false;
+    }
+  }
+
   /** 从短评 HTML 中解析所有磁力链接（翻页最多 MAX_REVIEW_PAGES 页） */
   async function fetchReviewItems(baseUrl) {
     const seen = new Set();
@@ -665,6 +683,29 @@
         const it = buildItem(h, el);
         if (it) {
           it.fromReview = true; // 标记来源：短评
+          // 短评中磁力链接之后的内容包含 ltx（不区分大小写）→ 名称末尾追加 " LTX"
+          try {
+            const scope =
+              (el &&
+                el.closest &&
+                (el.closest("div.content") ||
+                  el.closest(".content") ||
+                  el.closest("p") ||
+                  el.closest("li") ||
+                  el.closest("dd") ||
+                  el.closest("dt.review-item") ||
+                  el.closest(".review-item") ||
+                  el.closest("article"))) ||
+              el;
+            if (
+              reviewHasLtx(scope, h) &&
+              !/ltx$/i.test(String(it.name || "").trim())
+            ) {
+              it.name = String(it.name || "") + " LTX";
+            }
+          } catch (e) {
+            /* ignore */
+          }
           items.push(it);
         }
       }
@@ -1001,7 +1042,17 @@
     .m115-btn.danger:hover { background: #d9342b; }
     .m115-panel.m115-tab-exists .m115-pagetitle,
     .m115-panel.m115-tab-exists .m115-exists,
-    .m115-panel.m115-tab-exists .m115-imageinfo { display: none !important; }
+    .m115-panel.m115-tab-exists .m115-imageinfo,
+    .m115-panel.m115-tab-exists .m115-sortbar { display: none !important; }
+    .m115-sortbar { display: flex; align-items: center; gap: 6px; padding: 2px 16px 2px; }
+    .m115-sortlabel { font-size: 12px; color: #86909c; }
+    .m115-sortbtn {
+      border: 1px solid #d9d9d9; border-radius: 6px;
+      background: #fff; color: #4e5969;
+      padding: 2px 10px; font-size: 12px; cursor: pointer;
+    }
+    .m115-sortbtn:hover { border-color: #1677ff; color: #1677ff; }
+    .m115-sortbtn.active { border-color: #1677ff; color: #1677ff; background: #e6f4ff; font-weight: 600; }
     .m115-logrow {
       display: flex; gap: 10px;
       padding: 7px 16px;
@@ -1110,11 +1161,20 @@
   const pageTitleEl = h("div", { class: "m115-pagetitle" });
   const existsEl = h("div", { class: "m115-exists", style: "display:none" });
   const imageInfoEl = h("div", { class: "m115-imageinfo" });
+  const sortSizeBtn = h("button", { class: "m115-sortbtn active", text: "按大小" });
+  const sortDateBtn = h("button", { class: "m115-sortbtn", text: "按日期" });
+  const sortBar = h(
+    "div",
+    { class: "m115-sortbar" },
+    h("span", { class: "m115-sortlabel", text: "排序：" }),
+    sortSizeBtn,
+    sortDateBtn
+  );
   const body = h("div", { class: "m115-body" });
   const tabMagBtn = h("button", { class: "m115-tab active", text: "磁力链接" });
   const tabExistsBtn = h("button", { class: "m115-tab", text: "115结果" });
   const tabBar = h("div", { class: "m115-tabs" }, tabMagBtn, tabExistsBtn);
-  panel.append(header, tabBar, pageTitleEl, existsEl, imageInfoEl, body);
+  panel.append(header, tabBar, pageTitleEl, existsEl, imageInfoEl, sortBar, body);
 
   // 提示气泡
   const toast = h("div", { class: "m115-toast" });
@@ -1136,6 +1196,8 @@
   let lastRender = { items: [], title: "", imageUrl: "", imageName: "" };
   let logMode = false; // 当前是否处于日志视图
   let activeTab = "mag"; // 当前标签页："mag"=磁力链接，"exists"=115结果
+  let sortMode = "size"; // 磁力列表排序方式："size"=按大小，"date"=按日期
+  const SORT_LABEL = { size: "大小", date: "日期" };
   // 最近一次 115 查重结果（用于「115结果」标签页）
   let lastExists = { ok: false, code: "", exists: false, matches: [] };
 
@@ -1172,7 +1234,51 @@
     }
   }
 
-  /** 渲染：页面标题（最上面）+ 图片地址 + 磁力链接列表（从大到小）；无资源时提示「无资源」 */
+  /** 日期字符串 → 时间戳（用于按日期排序；无日期返回 -1 排在最后） */
+  function dateSortValue(s) {
+    if (!s) return -1;
+    const m = String(s).match(/(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})/);
+    if (!m) return -1;
+    return new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3])).getTime();
+  }
+
+  /** 按当前排序方式返回新数组（大小降序 / 日期降序，无日期沉底） */
+  function sortItems(items) {
+    const arr = (items || []).slice();
+    if (sortMode === "date") {
+      arr.sort((a, b) => dateSortValue(b.date) - dateSortValue(a.date) || b.bytes - a.bytes);
+    } else {
+      arr.sort((a, b) => b.bytes - a.bytes);
+    }
+    return arr;
+  }
+
+  /** 更新排序按钮高亮状态 */
+  function updateSortButtons() {
+    sortSizeBtn.className = "m115-sortbtn" + (sortMode === "size" ? " active" : "");
+    sortDateBtn.className = "m115-sortbtn" + (sortMode === "date" ? " active" : "");
+  }
+
+  /** 切换排序方式并重绘磁力列表 */
+  function setSortMode(mode) {
+    if (mode !== "size" && mode !== "date") return;
+    if (sortMode === mode) return;
+    sortMode = mode;
+    updateSortButtons();
+    try {
+      chrome.storage.local.set({ m115SortMode: sortMode });
+    } catch (e) {
+      /* ignore */
+    }
+    if (activeTab === "mag") {
+      render(lastRender.items, lastRender.title, lastRender.imageUrl, lastRender.imageName);
+    }
+  }
+
+  sortSizeBtn.addEventListener("click", () => setSortMode("size"));
+  sortDateBtn.addEventListener("click", () => setSortMode("date"));
+
+  /** 渲染：页面标题（最上面）+ 图片地址 + 磁力链接列表（按当前排序方式）；无资源时提示「无资源」 */
   function render(items, title, imageUrl, imageName) {
     // 页面标题
     pageTitleEl.textContent = "";
@@ -1198,16 +1304,17 @@
 
     // 列表
     body.textContent = "";
-    if (!items.length) {
+    const list = sortItems(items);
+    if (!list.length) {
       countEl.textContent = "";
       body.appendChild(h("div", { class: "m115-empty", text: "无资源" }));
       return;
     }
-    const reviewCount = items.filter((it) => it.fromReview).length;
+    const reviewCount = list.filter((it) => it.fromReview).length;
     countEl.textContent =
-      "共发现 " + items.length + " 个磁力链接（按大小排序" +
+      "共发现 " + list.length + " 个磁力链接（按" + SORT_LABEL[sortMode] + "排序" +
       (reviewCount ? "，其中短评 " + reviewCount + " 条" : "") + "）";
-    for (const it of items) {
+    for (const it of list) {
       const info = h(
         "div",
         { class: "m115-info" },
@@ -1776,6 +1883,19 @@
 
   // 页面加载后自动预热一次 115 Cookie（失败静默，不影响使用）
   sendMessage({ type: "get115Cookies" }).catch(() => {});
+
+  // 恢复上次保存的排序方式（大小 / 日期）
+  try {
+    chrome.storage.local.get("m115SortMode", (o) => {
+      const m = o && o.m115SortMode;
+      if (m === "date" || m === "size") {
+        sortMode = m;
+        updateSortButtons();
+      }
+    });
+  } catch (e) {
+    /* ignore */
+  }
 
   // 预加载短评（/reviews/lastest）中的磁力链接，供「分析」弹框直接展示
   loadReviewLinks();
