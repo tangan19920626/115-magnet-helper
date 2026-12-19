@@ -379,6 +379,44 @@
   }
 
   /**
+   * 去掉标题末尾的括号及括号里的内容（用户规范）：如 "标题（ブルーレイディスク）" → "标题"；
+   * 连续多个末尾括号依次全部去掉（"标题（A）（B）" → "标题"）。
+   * 支持圆括号（全角/半角）与方括号【】。支持嵌套括号匹配。
+   * 若去掉后为空，则返回原字符串。
+   */
+  function stripTrailingBrackets(title) {
+    let t = String(title || "").trim();
+    const pairs = {
+      ")": "(",
+      "）": "（",
+      "】": "【",
+    };
+    const original = t;
+    for (let guard = 0; guard < 20; guard++) {
+      const last = t.slice(-1);
+      const open = pairs[last];
+      if (!open) break;
+      // 从末尾反向查找匹配的开括号（考虑嵌套）
+      let depth = 0;
+      let idx = -1;
+      for (let i = t.length - 1; i >= 0; i--) {
+        const ch = t[i];
+        if (ch === last) depth++;
+        else if (ch === open) {
+          depth--;
+          if (depth === 0) {
+            idx = i;
+            break;
+          }
+        }
+      }
+      if (idx < 0) break;
+      t = t.slice(0, idx).trim();
+    }
+    return t || original;
+  }
+
+  /**
    * 从网页内容中获取「以字母/数字开头的完整标题」（不使用 document.title）：
    * 按优先级收集候选文本——站点专属（sav-id / current-title 所在标题容器）→
    * title 类元素 / 标题元素 / 普通链接 / 文本块。
@@ -434,14 +472,15 @@
     // 站点专属标题（.current-title 自身文本 / sav-id 所在容器可见文本）：
     // 不强制以字母/数字开头（javdb 的真实标题可能是日文等），仅限制长度
     const isSiteTitle = (t) => t.length >= 3 && t.length <= 300;
-    return (
+    const raw =
       longest(siteTexts, isSiteTitle) ||
       longest(titleElTexts) ||
       longest(headingTexts) ||
       longest(linkTexts) ||
       longest(blockTexts) ||
-      ""
-    );
+      "";
+    // 去掉末尾括号及括号里的内容（如 javdb 的「（ブルーレイディスク）」）
+    return stripTrailingBrackets(raw);
   }
 
   /** 支持的下载链接前缀：magnet 磁力、ed2k 电驴 */
