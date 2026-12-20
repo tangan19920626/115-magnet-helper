@@ -379,10 +379,50 @@
   }
 
   /**
+   * 判断按空格分出的某一段是否「整体被括号包含」：
+   * 段内所有字符都必须落在括号内（如 "（ブルーレイディスク）"、"（A）（B）"），
+   * 括号配对完整且正确；有任何普通字符在括号外则不算。
+   */
+  function isFullyBracketedSegment(seg) {
+    if (!seg) return false;
+    const matchOpen = { "（": "）", "(": ")", "【": "】" };
+    const matchClose = { "）": "（", ")": "(", "】": "【" };
+    const stack = [];
+    for (let i = 0; i < seg.length; i++) {
+      const ch = seg[i];
+      if (matchOpen[ch]) {
+        stack.push(matchOpen[ch]);
+      } else if (matchClose[ch]) {
+        if (!stack.length || stack[stack.length - 1] !== ch) return false;
+        stack.pop();
+      } else if (!stack.length) {
+        return false; // 普通字符在括号外 → 不是整体被括号包含
+      }
+    }
+    return stack.length === 0;
+  }
+
+  /** 标题按空格分段：找到第一段整体被括号包住的段，去掉该段及其后的全部内容 */
+  function cutAtBracketedSegment(t) {
+    const segs = String(t || "").split(" ");
+    for (let i = 0; i < segs.length; i++) {
+      if (isFullyBracketedSegment(segs[i])) {
+        return segs.slice(0, i).join(" ").trim();
+      }
+    }
+    return t;
+  }
+
+  /**
    * 去掉标题末尾的括号及括号里的内容（用户规范）：如 "标题（ブルーレイディスク）" → "标题"；
    * 连续多个末尾括号依次全部去掉（"标题（A）（B）" → "标题"）。
    * 支持圆括号（全角/半角）与方括号【】。支持嵌套括号匹配。
-   * 同时去掉标题末尾固定文案「生写真3枚セット」（规则同括号，循环处理，二者可交替出现）。
+   * 同时去掉标题末尾以「生写真」开头的内容：
+   *  - 最后一个空格后的内容以「生写真」开头 → 去掉该段（如 "标题 生写真3枚付き" → "标题"）；
+   *  - 末尾固定文案「生写真3枚セット」（无空格时，规则同括号）；
+   * 按空格分段后，若某一段整体被括号包住（如 "（ブルーレイディスク）"），
+   * 则去掉该段及其后的全部内容（如 "标题 （ブルーレイディスク） 特典" → "标题"）。
+   * 以上规则循环处理（可交替出现），直到不再变化。
    * 若全部去掉后为空，则返回原字符串。
    */
   function stripTrailingBrackets(title) {
@@ -396,9 +436,14 @@
     const original = t;
     for (let guard = 0; guard < 30; guard++) {
       const before = t;
-      // 1) 末尾固定文案「生写真3枚セット」
+      // 1) 末尾固定文案「生写真3枚セット」（无空格时）
       t = t.replace(suffixRe, "").trim();
-      // 2) 末尾括号（支持嵌套）
+      // 2) 最后一个空格后的内容以「生写真」开头 → 去掉该段（含前面的空格）
+      const sp = t.lastIndexOf(" ");
+      if (sp >= 0 && t.slice(sp + 1).startsWith("生写真")) {
+        t = t.slice(0, sp).trim();
+      }
+      // 3) 末尾括号（支持嵌套）
       const last = t.slice(-1);
       const open = pairs[last];
       if (open) {
@@ -417,7 +462,9 @@
         }
         if (idx >= 0) t = t.slice(0, idx).trim();
       }
-      if (t === before) break; // 末尾既无括号也无该文案
+      // 4) 按空格分段：某段整体被括号包住 → 去掉该段及其后全部内容
+      t = cutAtBracketedSegment(t);
+      if (t === before) break; // 已无可去掉的内容
     }
     return t || original;
   }
@@ -1059,6 +1106,7 @@
     }
     .m115-sortbtn:hover { border-color: #1677ff; color: #1677ff; }
     .m115-sortbtn.active { border-color: #1677ff; color: #1677ff; background: #e6f4ff; font-weight: 600; }
+    .m115-ltxbtn.active { border-color: #ff7a00; color: #ff7a00; background: #fff7e8; }
     .m115-logrow {
       display: flex; gap: 10px;
       padding: 7px 16px;
@@ -1169,12 +1217,16 @@
   const imageInfoEl = h("div", { class: "m115-imageinfo" });
   const sortSizeBtn = h("button", { class: "m115-sortbtn active", text: "按大小" });
   const sortDateBtn = h("button", { class: "m115-sortbtn", text: "按日期" });
+  const ltxLabel = h("span", { class: "m115-sortlabel", text: "筛选：", style: "display:none" });
+  const ltxBtn = h("button", { class: "m115-sortbtn m115-ltxbtn", text: "LTX", style: "display:none" });
   const sortBar = h(
     "div",
     { class: "m115-sortbar" },
     h("span", { class: "m115-sortlabel", text: "排序：" }),
     sortSizeBtn,
-    sortDateBtn
+    sortDateBtn,
+    ltxLabel,
+    ltxBtn
   );
   const body = h("div", { class: "m115-body" });
   const tabMagBtn = h("button", { class: "m115-tab active", text: "磁力链接" });
@@ -1204,6 +1256,8 @@
   let activeTab = "mag"; // 当前标签页："mag"=磁力链接，"exists"=115结果
   let sortMode = "size"; // 磁力列表排序方式："size"=按大小，"date"=按日期
   const SORT_LABEL = { size: "大小", date: "日期" };
+  let ltxFilter = false; // 是否只显示名称含 LTX 的磁力（不区分大小写）
+  const LTX_NAME_RE = /ltx/i;
   // 最近一次 115 查重结果（用于「115结果」标签页）
   let lastExists = { ok: false, code: "", exists: false, matches: [] };
 
@@ -1284,6 +1338,21 @@
   sortSizeBtn.addEventListener("click", () => setSortMode("size"));
   sortDateBtn.addEventListener("click", () => setSortMode("date"));
 
+  /** 切换 LTX 过滤（只保留名称含 ltx 的磁力），并重绘磁力列表 */
+  function setLtxFilter(on) {
+    ltxFilter = !!on;
+    try {
+      chrome.storage.local.set({ m115LtxFilter: ltxFilter });
+    } catch (e) {
+      /* ignore */
+    }
+    if (activeTab === "mag") {
+      render(lastRender.items, lastRender.title, lastRender.imageUrl, lastRender.imageName);
+    }
+  }
+
+  ltxBtn.addEventListener("click", () => setLtxFilter(!ltxFilter));
+
   /** 渲染：页面标题（最上面）+ 图片地址 + 磁力链接列表（按当前排序方式）；无资源时提示「无资源」 */
   function render(items, title, imageUrl, imageName) {
     // 页面标题
@@ -1310,16 +1379,28 @@
 
     // 列表
     body.textContent = "";
-    const list = sortItems(items);
+    // LTX 过滤标签：仅当有名称含 ltx 的磁力时显示；开启后只保留这类磁力
+    const ltxTotal = items.filter((it) => LTX_NAME_RE.test(String(it.name || ""))).length;
+    ltxBtn.style.display = ltxTotal ? "" : "none";
+    ltxLabel.style.display = ltxTotal ? "" : "none";
+    ltxBtn.textContent = "LTX (" + ltxTotal + ")";
+    ltxBtn.className = "m115-sortbtn m115-ltxbtn" + (ltxFilter && ltxTotal ? " active" : "");
+    const useLtxFilter = ltxFilter && ltxTotal > 0;
+    const base = useLtxFilter
+      ? items.filter((it) => LTX_NAME_RE.test(String(it.name || "")))
+      : items;
+    const list = sortItems(base);
     if (!list.length) {
       countEl.textContent = "";
       body.appendChild(h("div", { class: "m115-empty", text: "无资源" }));
       return;
     }
     const reviewCount = list.filter((it) => it.fromReview).length;
-    countEl.textContent =
-      "共发现 " + list.length + " 个磁力链接（按" + SORT_LABEL[sortMode] + "排序" +
-      (reviewCount ? "，其中短评 " + reviewCount + " 条" : "") + "）";
+    countEl.textContent = useLtxFilter
+      ? "筛选 LTX：显示 " + list.length + " / " + items.length + " 个磁力链接（按" +
+        SORT_LABEL[sortMode] + "排序" + (reviewCount ? "，其中短评 " + reviewCount + " 条" : "") + "）"
+      : "共发现 " + list.length + " 个磁力链接（按" + SORT_LABEL[sortMode] + "排序" +
+        (reviewCount ? "，其中短评 " + reviewCount + " 条" : "") + "）";
     for (const it of list) {
       const info = h(
         "div",
@@ -1890,7 +1971,7 @@
   // 页面加载后自动预热一次 115 Cookie（失败静默，不影响使用）
   sendMessage({ type: "get115Cookies" }).catch(() => {});
 
-  // 恢复上次保存的排序方式（大小 / 日期）
+  // 恢复上次保存的排序方式（大小 / 日期）与 LTX 过滤
   try {
     chrome.storage.local.get("m115SortMode", (o) => {
       const m = o && o.m115SortMode;
@@ -1898,6 +1979,13 @@
         sortMode = m;
         updateSortButtons();
       }
+    });
+  } catch (e) {
+    /* ignore */
+  }
+  try {
+    chrome.storage.local.get("m115LtxFilter", (o) => {
+      ltxFilter = !!(o && o.m115LtxFilter);
     });
   } catch (e) {
     /* ignore */
