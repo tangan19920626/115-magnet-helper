@@ -382,7 +382,8 @@
    * 去掉标题末尾的括号及括号里的内容（用户规范）：如 "标题（ブルーレイディスク）" → "标题"；
    * 连续多个末尾括号依次全部去掉（"标题（A）（B）" → "标题"）。
    * 支持圆括号（全角/半角）与方括号【】。支持嵌套括号匹配。
-   * 若去掉后为空，则返回原字符串。
+   * 同时去掉标题末尾固定文案「生写真3枚セット」（规则同括号，循环处理，二者可交替出现）。
+   * 若全部去掉后为空，则返回原字符串。
    */
   function stripTrailingBrackets(title) {
     let t = String(title || "").trim();
@@ -391,27 +392,32 @@
       "）": "（",
       "】": "【",
     };
+    const suffixRe = /生写真[3３]枚セット$/;
     const original = t;
-    for (let guard = 0; guard < 20; guard++) {
+    for (let guard = 0; guard < 30; guard++) {
+      const before = t;
+      // 1) 末尾固定文案「生写真3枚セット」
+      t = t.replace(suffixRe, "").trim();
+      // 2) 末尾括号（支持嵌套）
       const last = t.slice(-1);
       const open = pairs[last];
-      if (!open) break;
-      // 从末尾反向查找匹配的开括号（考虑嵌套）
-      let depth = 0;
-      let idx = -1;
-      for (let i = t.length - 1; i >= 0; i--) {
-        const ch = t[i];
-        if (ch === last) depth++;
-        else if (ch === open) {
-          depth--;
-          if (depth === 0) {
-            idx = i;
-            break;
+      if (open) {
+        let depth = 0;
+        let idx = -1;
+        for (let i = t.length - 1; i >= 0; i--) {
+          const ch = t[i];
+          if (ch === last) depth++;
+          else if (ch === open) {
+            depth--;
+            if (depth === 0) {
+              idx = i;
+              break;
+            }
           }
         }
+        if (idx >= 0) t = t.slice(0, idx).trim();
       }
-      if (idx < 0) break;
-      t = t.slice(0, idx).trim();
+      if (t === before) break; // 末尾既无括号也无该文案
     }
     return t || original;
   }
