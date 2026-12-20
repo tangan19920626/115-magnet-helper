@@ -645,6 +645,22 @@ function sanitizeFileName(name) {
 }
 
 /**
+ * 重命名时把原文件扩展名附到新名称上（用户规范）：
+ * 115 的 batch_rename 会把名称中最后一个 "." 当成扩展名分隔符——
+ * 标题本身带 "."（如 "SSIS-115 新人NO.1STYLE 香水じゅんAVデビュー"）且不带扩展名时，
+ * 会被截断成 "." 之前的部分（即 "SSIS-115 新人NO"）。
+ * 附上原扩展名后，最后一个 "." 才是真正的扩展名，标题中的 "." 得以保留。
+ */
+function withOriginalExtension(name, originalName) {
+  let base = String(name || "").trim();
+  const m = String(originalName || "").match(/(\.[^.\\/]+)$/);
+  const ext = m ? m[1] : "";
+  if (!ext) return base;
+  if (base.toLowerCase().endsWith(ext.toLowerCase())) base = base.slice(0, -ext.length);
+  return sanitizeFileName(base) + ext;
+}
+
+/**
  * 移动文件到指定目录
  * POST https://webapi.115.com/files/move
  * 参数：pid=<目标目录cid>，fid[0]=<文件id> ...
@@ -741,12 +757,8 @@ async function renameImageInDir(dirCid, originalName, pageTitle, opts) {
     const extMatch = String(originalName).match(/(\.[^.\\/]+)$/);
     const baseName = String(originalName).replace(/\.[^.\\/]+$/, "");
     const buildBase = (n) => {
-      let base = sanitizeFileName(pageTitle || "未命名");
-      const m = String(n || "").match(/(\.[^.\\/]+)$/);
-      if (m && base.toLowerCase().endsWith(m[1].toLowerCase())) {
-        base = base.slice(0, -m[1].length); // 标题已带相同扩展名时去掉，避免双扩展名
-      }
-      return sanitizeFileName(base);
+      // 附上原扩展名：避免 115 把标题里的 "." 当扩展名分隔符截断名称
+      return withOriginalExtension(sanitizeFileName(pageTitle || "未命名"), n || originalName);
     };
 
     // 1) 上传响应带文件 id → 直接重命名（最可靠）
@@ -820,7 +832,7 @@ async function renameLargestFileInDir(dirId, pageTitle, magnetName, tabId, tagSt
     "info",
     tagStr + "目录中最大文件：" + largest.n + "（" + largest.s + " 字节，fid=" + largest.fid + "）"
   );
-  const newName = sanitizeFileName(pageTitle || magnetName || "未命名");
+  const newName = withOriginalExtension(sanitizeFileName(pageTitle || magnetName || "未命名"), largest.n);
   let res;
   try {
     res = await renameFile(largest.fid, newName);
@@ -1025,7 +1037,7 @@ async function renameFileById(yunDirCid, fileId, pageTitle, magnetName, tabId) {
     return;
   }
   // 文件：直接重命名（已在云下载目录，无需移动）
-  const newName = sanitizeFileName(pageTitle || magnetName || "未命名");
+  const newName = withOriginalExtension(sanitizeFileName(pageTitle || magnetName || "未命名"), target.n);
   let res;
   try {
     res = await renameFile(target.fid, newName);
