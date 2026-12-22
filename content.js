@@ -1112,6 +1112,13 @@
     .m115-dir-btn.danger { color: #cf1322; border-color: #ffd4d2; }
     .m115-dir-btn:disabled { opacity: .55; cursor: not-allowed; }
     .m115-dir-info { padding: 4px 16px 6px; font-size: 12px; color: #4e5969; line-height: 1.7; }
+    .m115-dir-opt {
+      display: flex; align-items: flex-start; gap: 6px;
+      padding: 0 16px 6px;
+      font-size: 12px; color: #4e5969; line-height: 1.6;
+      cursor: pointer;
+    }
+    .m115-dir-opt input { margin-top: 2px; cursor: pointer; }
     .m115-dir-info b { color: #1d2129; }
     .m115-dir-crumb { padding: 2px 16px 6px; font-size: 12px; color: #86909c; word-break: break-all; }
     .m115-dir-row {
@@ -1312,6 +1319,8 @@
   };
   let dirBrowser = null; // 目录浏览界面状态：{ cid, path:[{cid,name}], dirs:[], loading, error }
   const dirBrowseCache = new Map(); // 浏览子目录的小缓存 cid → { dirs, at }
+  const HIDE_EXISTING_STORE = "m115HideExisting"; // storage key：是否隐藏已存在的影片
+  let hideExisting = false; // 是否隐藏当前页已存在于所选目录的影片（详情页只标红不隐藏）
 
   /* ================= 交互逻辑 ================= */
 
@@ -1669,6 +1678,87 @@
     for (const n of document.querySelectorAll("." + DIR_MARK_CLASS)) n.remove();
   }
 
+  /** 是否影片详情页（详情页只标红，不隐藏影片） */
+  function isMovieDetailPage() {
+    return /^\/v\/[^/]+/.test(location.pathname);
+  }
+
+  /** 注入页面级样式（隐藏影片卡片用；只注入一次） */
+  function ensureHideStyle() {
+    try {
+      if (document.getElementById("m115-hide-style")) return;
+      const st = document.createElement("style");
+      st.id = "m115-hide-style";
+      st.textContent = ".m115-hidden-card{display:none !important;}";
+      (document.head || document.documentElement).appendChild(st);
+    } catch (e) {
+      /* ignore */
+    }
+  }
+
+  /** 页面上方「已隐藏 N 部」提示 */
+  function updateHideHint(count) {
+    try {
+      let hint = document.querySelector(".m115-hide-hint");
+      if (!hint) {
+        if (!count) return;
+        hint = document.createElement("div");
+        hint.className = "m115-hide-hint";
+        hint.style.cssText =
+          "position:fixed;top:16px;left:16px;z-index:2147483646;" +
+          "padding:6px 12px;border-radius:16px;font:600 12px/1.4 sans-serif;" +
+          "background:rgba(0,0,0,.75);color:#fff;box-shadow:0 2px 8px rgba(0,0,0,.25);" +
+          "pointer-events:none;";
+        (document.body || document.documentElement).appendChild(hint);
+      }
+      if (count > 0) {
+        const txt = "已隐藏 " + count + " 部已存在于所选目录的影片";
+        if (hint.textContent !== txt) hint.textContent = txt;
+        if (hint.style.display === "none") hint.style.display = "";
+      } else if (hint.style.display !== "none") {
+        hint.style.display = "none";
+      }
+    } catch (e) {
+      /* ignore */
+    }
+  }
+
+  /**
+   * 隐藏/恢复当前列表页中已存在于所选目录的影片卡片（封面 + 番号整卡隐藏）。
+   * 详情页只标红、不隐藏（用户规范）；复用 dirMatchMatched，不新增请求。
+   */
+  function applyHideExisting() {
+    if (!isJavdbHost(location.hostname)) return;
+    const detailPage = isMovieDetailPage();
+    const cards = detailPage ? [] : Array.from(document.querySelectorAll(".movie-list .item"));
+    const useHide = !!(hideExisting && matchDir && matchDir.cid && dirMatchMatched && dirMatchMatched.size);
+    if (useHide && cards.length) ensureHideStyle();
+    let hiddenCount = 0;
+    for (const card of cards) {
+      let shouldHide = false;
+      if (useHide) {
+        const sav = card.querySelector(".sav-id");
+        if (sav) {
+          const raw = (sav.getAttribute("data-av") || sav.textContent || "").trim();
+          const code = raw.split(/\s+/)[0];
+          if (code && dirMatchMatched.has(code.toUpperCase())) shouldHide = true;
+        }
+      }
+      if (shouldHide) {
+        if (!card.classList.contains("m115-hidden-card")) card.classList.add("m115-hidden-card");
+        hiddenCount++;
+      } else if (card.classList.contains("m115-hidden-card")) {
+        card.classList.remove("m115-hidden-card");
+      }
+    }
+    // 详情页（或 SPA 从列表跳转过来）残留的隐藏类 → 全部恢复
+    if (detailPage) {
+      for (const c of document.querySelectorAll(".m115-hidden-card")) c.classList.remove("m115-hidden-card");
+      hiddenCount = 0;
+    }
+    updateHideHint(hiddenCount);
+  }
+
   /** 执行目录匹配：把当前页番号发给后台比对（目录番号集合有缓存），并在页面上打标记 */
   async function runDirMatch(opts) {
     opts = opts || {};
@@ -1677,6 +1767,7 @@
       clearDirMarks();
       dirMatchSig = "";
       dirMatchMatched = new Set();
+      applyHideExisting();
       return;
     }
     const entries = collectPageSavCodes();
@@ -1687,11 +1778,13 @@
       clearDirMarks();
       dirMatchSig = sig;
       dirMatchMatched = new Set();
+      applyHideExisting();
       return;
     }
     // 番号没变且不是强制刷新 → 只补标记（例如页面新增了同番号卡片），不发请求
     if (!opts.force && sig === dirMatchSig) {
       for (const e of entries) setSavMarker(e.el, dirMatchMatched.has(e.code.toUpperCase()));
+      applyHideExisting();
       return;
     }
     if (dirMatchBusy) {
@@ -1735,6 +1828,7 @@
       dirMatchStatus = { ...dirMatchStatus, loading: false, error: (res && res.error) || "匹配失败" };
     }
     if (activeTab === "dir") renderDirView();
+    applyHideExisting();
     // 等待期间页面若出现新番号 → 再跑一次
     const afterSig = Array.from(new Set(collectPageSavCodes().map((e) => e.code))).sort().join(",");
     if (matchDir && afterSig !== codes.slice().sort().join(",")) scheduleDirMatch(200);
@@ -1770,10 +1864,11 @@
       at: 0,
     };
     if (matchDir) scheduleDirMatch(100);
+    applyHideExisting();
     if (activeTab === "dir") renderDirView();
   }
 
-  /** 读取已保存的目录选择 */
+  /** 读取已保存的目录选择与隐藏选项 */
   function loadMatchDirFromStorage() {
     try {
       chrome.storage.local.get(DIR_MATCH_STORE, (o) => {
@@ -1785,17 +1880,33 @@
     } catch (e) {
       /* ignore */
     }
+    try {
+      chrome.storage.local.get(HIDE_EXISTING_STORE, (o) => {
+        hideExisting = !!(o && o[HIDE_EXISTING_STORE]);
+        if (activeTab === "dir") renderDirView();
+        applyHideExisting();
+      });
+    } catch (e) {
+      /* ignore */
+    }
   }
 
-  // 其它标签页/弹框修改了目录选择 → 同步并重新匹配
+  // 其它标签页/弹框修改了目录选择或隐藏选项 → 同步并重新匹配/套用
   try {
     chrome.storage.onChanged.addListener((changes, area) => {
-      if (area !== "local" || !changes[DIR_MATCH_STORE]) return;
+      if (area !== "local") return;
+      if (changes[HIDE_EXISTING_STORE]) {
+        hideExisting = !!changes[HIDE_EXISTING_STORE].newValue;
+        applyHideExisting();
+        if (activeTab === "dir") renderDirView();
+      }
+      if (!changes[DIR_MATCH_STORE]) return;
       const d = changes[DIR_MATCH_STORE].newValue;
       matchDir = d && d.cid ? d : null;
       clearDirMarks();
       dirMatchSig = "";
       dirMatchMatched = new Set();
+      applyHideExisting();
       if (matchDir) scheduleDirMatch(100);
       if (activeTab === "dir") renderDirView();
     });
@@ -1953,6 +2064,30 @@
       );
     }
     body.appendChild(info);
+
+    // «隐藏已存在影片» 选项（仅列表页生效；详情页只标红不隐藏）
+    const hideInput = document.createElement("input");
+    hideInput.type = "checkbox";
+    hideInput.checked = !!hideExisting;
+    hideInput.disabled = !(matchDir && matchDir.cid);
+    hideInput.style.cursor = "pointer";
+    hideInput.addEventListener("change", () => {
+      hideExisting = !!hideInput.checked;
+      try {
+        chrome.storage.local.set({ [HIDE_EXISTING_STORE]: hideExisting });
+      } catch (e) {
+        /* ignore */
+      }
+      applyHideExisting();
+    });
+    const hideLabel = h(
+      "label",
+      { class: "m115-dir-opt" },
+      hideInput,
+      document.createTextNode(" 隐藏已存在于所选目录的影片（番号 + 封面整卡隐藏；详情页只标红）")
+    );
+    if (!(matchDir && matchDir.cid)) hideLabel.style.opacity = "0.55";
+    body.appendChild(hideLabel);
 
     const bar = h("div", { class: "m115-dir-bar" });
     const selBtn = h("button", {
