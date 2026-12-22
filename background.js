@@ -1156,6 +1156,162 @@ async function fetchHtmlForContent(url) {
   }
 }
 
+/* ================= 115 目录匹配（当前页番号是否存在于选中目录） ================= */
+
+const DIR_CODES_KEY = "m115DirCodes";
+const DIR_CODES_TTL = 15 * 60 * 1000; // 缓存 15 分钟
+const DIR_LIST_LIMIT = 1150;
+const DIR_MAX_PAGES = 20; // 超大目录最多翻 20 页（约 2.3 万条）
+
+/**
+ * 由目录内名称构建「番号集合」：**只认名称开头的番号**（用户规范）。
+ * 如 "START-689 标题.mp4" → "start-689"；"MIAA-123-C …" → "miaa-123" 与 "miaa-123-c"。
+ * 匹配时用 Set.has(code.toLowerCase()) 即可，O(1)。
+ */
+function buildDirCodeSet(names) {
+  const set = new Set();
+  for (const raw of names || []) {
+    const name = String(raw || "").toLowerCase();
+    const m = name.match(/^[a-z0-9]+(?:-[a-z0-9]+)*/);
+    if (!m) continue;
+    const parts = m[0].split("-");
+    let acc = "";
+    for (let i = 0; i < parts.length; i++) {
+      acc = i === 0 ? parts[i] : acc + "-" + parts[i];
+      if (/\d/.test(acc)) set.add(acc); // 需含数字才是番号样式
+    }
+  }
+  return set;
+}
+
+/** 分页获取目录下所有条目名称（文件 + 子目录） */
+async function listAllDirNames(cid) {
+  const names = [];
+  let offset = 0;
+  let total = 0;
+  let truncated = false;
+  for (let page = 0; page < DIR_MAX_PAGES; page++) {
+    const q = new URLSearchParams({
+      aid: "1",
+      cid: String(cid || "0"),
+      o: "user_ptime",
+      asc: "0",
+      offset: String(offset),
+      show_dir: "1",
+      limit: String(DIR_LIST_LIMIT),
+      snap: "0",
+      natsort: "0",
+      record_open_time: "1",
+      format: "json",
+      fc_mix: "0",
+    });
+    const json = await requestJson("https://webapi.115.com/files?" + q.toString());
+    if (!json || json.state === false) {
+      throw new Error(
+        "目录列表获取失败：" + ((json && json.error_msg) || (json && json.error) || "state=false")
+      );
+    }
+    const data = Array.isArray(json.data) ? json.data : [];
+    if (page === 0 && json.count !== undefined && json.count !== null) total = Number(json.count) || 0;
+    for (const f of data) names.push(String(f.n || ""));
+    offset += data.length;
+    if (!data.length) break;
+    if (total && offset >= total) break;
+    if (data.length < DIR_LIST_LIMIT) break;
+    if (page === DIR_MAX_PAGES - 1) truncated = true;
+  }
+  return { names, total: total || names.length, truncated };
+}
+
+let dirCodesMem = null; // { cid, set, codes, total, truncated, fetchedAt }
+
+/** 获取目录的番号集合（内存 + storage 缓存；force 强制重新拉取） */
+async function getDirCodeSet(cid, force) {
+  const key = String(cid || "0");
+  const now = Date.now();
+  if (!force) {
+    if (dirCodesMem && dirCodesMem.cid === key && now - dirCodesMem.fetchedAt < DIR_CODES_TTL) {
+      return { ...dirCodesMem, fromCache: true };
+    }
+    try {
+      const st = await chrome.storage.local.get(DIR_CODES_KEY);
+      const rec = st && st[DIR_CODES_KEY];
+      if (rec && rec.cid === key && now - rec.fetchedAt < DIR_CODES_TTL && Array.isArray(rec.codes)) {
+        const mem = {
+          cid: key,
+          set: new Set(rec.codes),
+          codes: rec.codes,
+          total: rec.total || 0,
+          truncated: !!rec.truncated,
+          fetchedAt: rec.fetchedAt,
+        };
+        dirCodesMem = mem;
+        return { ...mem, fromCache: true };
+      }
+    } catch (e) {
+      /* ignore */
+    }
+  }
+  const r = await listAllDirNames(key);
+  const set = buildDirCodeSet(r.names);
+  const codes = Array.from(set);
+  const mem = {
+    cid: key,
+    set,
+    codes,
+    total: r.total,
+    truncated: !!r.truncated,
+    fetchedAt: now,
+  };
+  dirCodesMem = mem;
+  try {
+    await chrome.storage.local.set({
+      [DIR_CODES_KEY]: {
+        cid: key,
+        codes,
+        total: mem.total,
+        truncated: mem.truncated,
+        fetchedAt: now,
+      },
+    });
+  } catch (e) {
+    /* ignore */
+  }
+  return { ...mem, fromCache: false };
+}
+
+/** 浏览 115 目录：列出子目录（有 uid 的是文件 → 过滤掉） */
+async function list115SubDirs(cid) {
+  const q = new URLSearchParams({
+    aid: "1",
+    cid: String(cid || "0"),
+    o: "user_ptime",
+    asc: "0",
+    offset: "0",
+    show_dir: "1",
+    limit: String(DIR_LIST_LIMIT),
+    snap: "0",
+    natsort: "0",
+    record_open_time: "1",
+    format: "json",
+    fc_mix: "0",
+  });
+  const json = await requestJson("https://webapi.115.com/files?" + q.toString());
+  if (!json || json.state === false) {
+    throw new Error(
+      "目录列表获取失败：" + ((json && json.error_msg) || (json && json.error) || "state=false")
+    );
+  }
+  const data = Array.isArray(json.data) ? json.data : [];
+  const dirs = [];
+  for (const f of data) {
+    const hasUid = f.uid !== undefined && f.uid !== null && f.uid !== "";
+    if (hasUid) continue; // 有 uid 是文件
+    dirs.push({ cid: String(f.cid || ""), name: String(f.n || "") });
+  }
+  return { dirs, total: Number(json.count) || data.length };
+}
+
 /* ================= 消息处理 ================= */
 
 async function handleTransferMagnet(msg, sender) {
@@ -1315,6 +1471,35 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === "searchExisting") {
     searchExistingMovies(String(msg.title || ""), String(msg.code || ""))
       .then(sendResponse)
+      .catch((e) => sendResponse({ ok: false, error: String(e && e.message ? e.message : e) }));
+    return true;
+  }
+
+  // 目录匹配：浏览 115 子目录（弹框逐级选择）
+  if (msg.type === "list115Dirs") {
+    list115SubDirs(String(msg.cid || "0"))
+      .then((r) => sendResponse({ ok: true, cid: String(msg.cid || "0"), dirs: r.dirs, total: r.total }))
+      .catch((e) => sendResponse({ ok: false, error: String(e && e.message ? e.message : e) }));
+    return true;
+  }
+
+  // 目录匹配：判断当前页番号是否在选中目录中（目录番号集合带缓存）
+  if (msg.type === "matchDirCodes") {
+    const cid = String(msg.cid || "0");
+    const codes = Array.isArray(msg.codes) ? msg.codes.map((c) => String(c || "")) : [];
+    getDirCodeSet(cid, !!msg.force)
+      .then((r) => {
+        const matched = codes.filter((c) => r.set.has(c.toLowerCase()));
+        sendResponse({
+          ok: true,
+          matched,
+          total: r.total,
+          truncated: r.truncated,
+          fetchedAt: r.fetchedAt,
+          fromCache: r.fromCache,
+          codesCount: r.codes.length,
+        });
+      })
       .catch((e) => sendResponse({ ok: false, error: String(e && e.message ? e.message : e) }));
     return true;
   }

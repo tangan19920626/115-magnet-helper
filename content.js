@@ -1097,6 +1097,36 @@
     .m115-panel.m115-tab-exists .m115-exists,
     .m115-panel.m115-tab-exists .m115-imageinfo,
     .m115-panel.m115-tab-exists .m115-sortbar { display: none !important; }
+    .m115-panel.m115-tab-dir .m115-pagetitle,
+    .m115-panel.m115-tab-dir .m115-exists,
+    .m115-panel.m115-tab-dir .m115-imageinfo,
+    .m115-panel.m115-tab-dir .m115-sortbar { display: none !important; }
+    .m115-dir-bar { display: flex; flex-wrap: wrap; gap: 6px; padding: 6px 16px 8px; }
+    .m115-dir-btn {
+      border: 1px solid #d9d9d9; border-radius: 6px;
+      background: #fff; color: #4e5969;
+      padding: 4px 10px; font-size: 12px; cursor: pointer;
+    }
+    .m115-dir-btn:hover { border-color: #1677ff; color: #1677ff; }
+    .m115-dir-btn.primary { border-color: #1677ff; color: #1677ff; background: #e6f4ff; font-weight: 600; }
+    .m115-dir-btn.danger { color: #cf1322; border-color: #ffd4d2; }
+    .m115-dir-btn:disabled { opacity: .55; cursor: not-allowed; }
+    .m115-dir-info { padding: 4px 16px 6px; font-size: 12px; color: #4e5969; line-height: 1.7; }
+    .m115-dir-info b { color: #1d2129; }
+    .m115-dir-crumb { padding: 2px 16px 6px; font-size: 12px; color: #86909c; word-break: break-all; }
+    .m115-dir-row {
+      display: flex; align-items: center; gap: 8px;
+      padding: 8px 16px;
+      border-bottom: 1px solid #f2f3f5;
+    }
+    .m115-dir-row:hover { background: #f7f9fc; }
+    .m115-dir-name { flex: 1; min-width: 0; font-size: 13px; color: #1d2129; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .m115-dir-enter {
+      flex: 0 0 auto; border: none; border-radius: 6px;
+      padding: 4px 10px; background: #1677ff; color: #fff;
+      font-size: 12px; cursor: pointer;
+    }
+    .m115-dir-enter:hover { background: #0958d9; }
     .m115-sortbar { display: flex; align-items: center; gap: 6px; padding: 2px 16px 2px; }
     .m115-sortlabel { font-size: 12px; color: #86909c; }
     .m115-sortbtn {
@@ -1231,7 +1261,8 @@
   const body = h("div", { class: "m115-body" });
   const tabMagBtn = h("button", { class: "m115-tab active", text: "磁力链接" });
   const tabExistsBtn = h("button", { class: "m115-tab", text: "115结果" });
-  const tabBar = h("div", { class: "m115-tabs" }, tabMagBtn, tabExistsBtn);
+  const tabDirBtn = h("button", { class: "m115-tab", text: "目录匹配" });
+  const tabBar = h("div", { class: "m115-tabs" }, tabMagBtn, tabExistsBtn, tabDirBtn);
   panel.append(header, tabBar, pageTitleEl, existsEl, imageInfoEl, sortBar, body);
 
   // 提示气泡
@@ -1260,6 +1291,27 @@
   const LTX_NAME_RE = /ltx/i;
   // 最近一次 115 查重结果（用于「115结果」标签页）
   let lastExists = { ok: false, code: "", exists: false, matches: [] };
+
+  /* ================= 目录匹配状态（「目录匹配」标签页 + 页面番号标记） ================= */
+  const DIR_MATCH_STORE = "m115MatchDir"; // storage key：{ cid, name, path }
+  const DIR_MARK_CLASS = "m115-dirmark"; // 页面标记 class：红色【已存在】
+  let matchDir = null; // 当前选择的 115 目录
+  let dirMatchSig = ""; // 上次匹配的番号签名（避免重复请求）
+  let dirMatchMatched = new Set(); // 上次命中的番号（大写）
+  let dirMatchBusy = false;
+  let dirMatchTimer = null;
+  let dirMatchStatus = {
+    loading: false,
+    error: "",
+    matched: 0,
+    total: 0,
+    codesCount: 0,
+    truncated: false,
+    fromCache: false,
+    at: 0,
+  };
+  let dirBrowser = null; // 目录浏览界面状态：{ cid, path:[{cid,name}], dirs:[], loading, error }
+  const dirBrowseCache = new Map(); // 浏览子目录的小缓存 cid → { dirs, at }
 
   /* ================= 交互逻辑 ================= */
 
@@ -1547,11 +1599,12 @@
     }
   }
 
-  /** 切换标签页："mag"=磁力链接，"exists"=115结果 */
+  /** 切换标签页："mag"=磁力链接，"exists"=115结果，"dir"=目录匹配 */
   function switchTab(tab) {
     activeTab = tab;
     tabMagBtn.className = "m115-tab" + (tab === "mag" ? " active" : "");
     tabExistsBtn.className = "m115-tab" + (tab === "exists" ? " active" : "");
+    tabDirBtn.className = "m115-tab" + (tab === "dir" ? " active" : "");
     if (logMode) {
       logMode = false;
       headerTitleEl.textContent = "磁力链接分析";
@@ -1559,15 +1612,365 @@
       clearLogBtn.style.display = "none";
     }
     panel.classList.toggle("m115-tab-exists", tab === "exists");
+    panel.classList.toggle("m115-tab-dir", tab === "dir");
     if (tab === "mag") {
       render(lastRender.items, lastRender.title, lastRender.imageUrl, lastRender.imageName);
-    } else {
+    } else if (tab === "exists") {
       renderExists();
+    } else {
+      renderDirView();
     }
   }
 
   tabMagBtn.addEventListener("click", () => switchTab("mag"));
   tabExistsBtn.addEventListener("click", () => switchTab("exists"));
+  tabDirBtn.addEventListener("click", () => switchTab("dir"));
+
+  /* ================= 「目录匹配」标签页：选择 115 目录 + 页面番号标记 ================= */
+
+  /** 收集当前 javdb 页面的番号（列表页/详情页的 .sav-id；优先 data-av） */
+  function collectPageSavCodes() {
+    const out = [];
+    const seen = new Set();
+    for (const el of document.querySelectorAll(".sav-id")) {
+      const raw = (el.getAttribute("data-av") || el.textContent || "").trim();
+      if (!raw) continue;
+      const code = raw.split(/\s+/)[0];
+      if (!code) continue;
+      const key = code.toUpperCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({ el, code });
+    }
+    return out;
+  }
+
+  /** 在番号前插入/移除红色【已存在】标记（插在 sav-id 之前，不改 sav-id 文本） */
+  function setSavMarker(el, on) {
+    if (!el || !el.parentNode) return;
+    const prev = el.previousElementSibling;
+    const has = !!(prev && prev.classList && prev.classList.contains(DIR_MARK_CLASS));
+    if (on) {
+      if (has) return;
+      const mark = document.createElement("span");
+      mark.className = DIR_MARK_CLASS;
+      mark.textContent = "【已存在】";
+      mark.style.color = "#cf1322";
+      mark.style.fontWeight = "600";
+      mark.style.marginRight = "2px";
+      el.parentNode.insertBefore(mark, el);
+    } else if (has) {
+      prev.remove();
+    }
+  }
+
+  /** 清除本页所有目录匹配标记 */
+  function clearDirMarks() {
+    for (const n of document.querySelectorAll("." + DIR_MARK_CLASS)) n.remove();
+  }
+
+  /** 执行目录匹配：把当前页番号发给后台比对（目录番号集合有缓存），并在页面上打标记 */
+  async function runDirMatch(opts) {
+    opts = opts || {};
+    if (!isJavdbHost(location.hostname)) return;
+    if (!matchDir || !matchDir.cid) {
+      clearDirMarks();
+      dirMatchSig = "";
+      dirMatchMatched = new Set();
+      return;
+    }
+    const entries = collectPageSavCodes();
+    const codes = Array.from(new Set(entries.map((e) => e.code)));
+    const sig = String(matchDir.cid) + "|" + codes.slice().sort().join(",");
+    // 当前页没有番号 → 不请求后台
+    if (!codes.length) {
+      clearDirMarks();
+      dirMatchSig = sig;
+      dirMatchMatched = new Set();
+      return;
+    }
+    // 番号没变且不是强制刷新 → 只补标记（例如页面新增了同番号卡片），不发请求
+    if (!opts.force && sig === dirMatchSig) {
+      for (const e of entries) setSavMarker(e.el, dirMatchMatched.has(e.code.toUpperCase()));
+      return;
+    }
+    if (dirMatchBusy) {
+      scheduleDirMatch(300);
+      return;
+    }
+    dirMatchBusy = true;
+    dirMatchStatus = { ...dirMatchStatus, loading: true, error: "" };
+    if (activeTab === "dir") renderDirView();
+    let res = null;
+    try {
+      res = await sendMessage({ type: "matchDirCodes", cid: matchDir.cid, codes, force: !!opts.force });
+    } catch (e) {
+      res = null;
+    }
+    dirMatchBusy = false;
+    if (res && res.ok) {
+      const matched = new Set((res.matched || []).map((s) => String(s).toUpperCase()));
+      for (const e of entries) setSavMarker(e.el, matched.has(e.code.toUpperCase()));
+      dirMatchMatched = matched;
+      dirMatchSig = sig;
+      dirMatchStatus = {
+        loading: false,
+        error: "",
+        matched: matched.size,
+        total: res.total || 0,
+        codesCount: res.codesCount || 0,
+        truncated: !!res.truncated,
+        fromCache: !!res.fromCache,
+        at: res.fetchedAt || Date.now(),
+      };
+      sendMessage({
+        type: "logEvent",
+        msg:
+          "目录匹配：页面番号 " + codes.length + " 个，命中 " + matched.size + " 个（目录名称 " +
+          (res.total || 0) + " 条，番号 " + (res.codesCount || 0) + " 个，" +
+          (res.fromCache ? "缓存" : "已刷新") + "）" +
+          (res.truncated ? "（目录过大，仅匹配前 20 页）" : ""),
+      }).catch(() => {});
+    } else {
+      dirMatchStatus = { ...dirMatchStatus, loading: false, error: (res && res.error) || "匹配失败" };
+    }
+    if (activeTab === "dir") renderDirView();
+    // 等待期间页面若出现新番号 → 再跑一次
+    const afterSig = Array.from(new Set(collectPageSavCodes().map((e) => e.code))).sort().join(",");
+    if (matchDir && afterSig !== codes.slice().sort().join(",")) scheduleDirMatch(200);
+  }
+
+  /** 防抖调度目录匹配 */
+  function scheduleDirMatch(delay) {
+    if (!isJavdbHost(location.hostname)) return;
+    clearTimeout(dirMatchTimer);
+    dirMatchTimer = setTimeout(() => runDirMatch(), delay || 350);
+  }
+
+  /** 保存/清除选择的目录（写 storage；storage.onChanged 会触发重新匹配） */
+  function saveMatchDir(d) {
+    try {
+      if (d && d.cid) chrome.storage.local.set({ [DIR_MATCH_STORE]: d });
+      else chrome.storage.local.remove(DIR_MATCH_STORE);
+    } catch (e) {
+      /* ignore */
+    }
+    matchDir = d && d.cid ? d : null;
+    clearDirMarks();
+    dirMatchSig = "";
+    dirMatchMatched = new Set();
+    dirMatchStatus = {
+      loading: false,
+      error: "",
+      matched: 0,
+      total: 0,
+      codesCount: 0,
+      truncated: false,
+      fromCache: false,
+      at: 0,
+    };
+    if (matchDir) scheduleDirMatch(100);
+    if (activeTab === "dir") renderDirView();
+  }
+
+  /** 读取已保存的目录选择 */
+  function loadMatchDirFromStorage() {
+    try {
+      chrome.storage.local.get(DIR_MATCH_STORE, (o) => {
+        const d = o && o[DIR_MATCH_STORE];
+        matchDir = d && d.cid ? d : null;
+        if (matchDir) scheduleDirMatch(200);
+        if (activeTab === "dir") renderDirView();
+      });
+    } catch (e) {
+      /* ignore */
+    }
+  }
+
+  // 其它标签页/弹框修改了目录选择 → 同步并重新匹配
+  try {
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (area !== "local" || !changes[DIR_MATCH_STORE]) return;
+      const d = changes[DIR_MATCH_STORE].newValue;
+      matchDir = d && d.cid ? d : null;
+      clearDirMarks();
+      dirMatchSig = "";
+      dirMatchMatched = new Set();
+      if (matchDir) scheduleDirMatch(100);
+      if (activeTab === "dir") renderDirView();
+    });
+  } catch (e) {
+    /* ignore */
+  }
+
+  /* ---------- 115 目录浏览（逐级选择） ---------- */
+
+  /** 加载某目录下的子目录（60 秒小缓存，避免来回点击重复请求） */
+  async function loadDirBrowser(cid) {
+    const key = String(cid || "0");
+    const now = Date.now();
+    const cached = dirBrowseCache.get(key);
+    if (cached && now - cached.at < 60 * 1000) {
+      if (dirBrowser && String(dirBrowser.cid) === key) {
+        dirBrowser.dirs = cached.dirs;
+        dirBrowser.loading = false;
+        dirBrowser.error = "";
+        if (activeTab === "dir") renderDirView();
+      }
+      return;
+    }
+    dirBrowser.loading = true;
+    dirBrowser.error = "";
+    dirBrowser.dirs = [];
+    if (activeTab === "dir") renderDirView();
+    let res = null;
+    try {
+      res = await sendMessage({ type: "list115Dirs", cid: key });
+    } catch (e) {
+      res = null;
+    }
+    // 用户可能已切换目录/取消浏览 → 丢弃过期结果
+    if (!dirBrowser || String(dirBrowser.cid) !== key) return;
+    dirBrowser.loading = false;
+    if (res && res.ok) {
+      dirBrowser.dirs = Array.isArray(res.dirs) ? res.dirs : [];
+      dirBrowseCache.set(key, { dirs: dirBrowser.dirs, at: Date.now() });
+    } else {
+      dirBrowser.error = (res && res.error) || "加载目录失败";
+    }
+    if (activeTab === "dir") renderDirView();
+  }
+
+  function openDirBrowser() {
+    dirBrowser = {
+      cid: "0",
+      path: [{ cid: "0", name: "115 根目录" }],
+      dirs: [],
+      loading: false,
+      error: "",
+    };
+    loadDirBrowser("0");
+  }
+
+  function enterDirBrowser(d) {
+    if (!dirBrowser) return;
+    dirBrowser.path.push({ cid: d.cid, name: d.name });
+    dirBrowser.cid = d.cid;
+    dirBrowser.dirs = [];
+    loadDirBrowser(d.cid);
+  }
+
+  function upDirBrowser() {
+    if (!dirBrowser || dirBrowser.path.length <= 1) return;
+    dirBrowser.path.pop();
+    dirBrowser.cid = dirBrowser.path[dirBrowser.path.length - 1].cid;
+    dirBrowser.dirs = [];
+    loadDirBrowser(dirBrowser.cid);
+  }
+
+  function confirmDirBrowser() {
+    if (!dirBrowser) return;
+    const top = dirBrowser.path[dirBrowser.path.length - 1];
+    const pathStr = dirBrowser.path.map((p) => p.name).join(" / ");
+    saveMatchDir({ cid: top.cid, name: top.name, path: pathStr });
+    dirBrowser = null;
+    if (activeTab === "dir") renderDirView();
+  }
+
+  /** 渲染「目录匹配」标签页（主界面 / 目录浏览界面） */
+  function renderDirView() {
+    if (activeTab !== "dir") return;
+    body.textContent = "";
+    countEl.textContent = "";
+
+    if (dirBrowser) {
+      // 目录浏览界面
+      const pathStr = dirBrowser.path.map((p) => p.name).join(" / ");
+      body.appendChild(h("div", { class: "m115-dir-crumb", text: "路径：" + pathStr }));
+      const upBtn = h("button", { class: "m115-dir-btn", text: "← 上一级" });
+      const okBtn = h("button", { class: "m115-dir-btn primary", text: "选择此目录" });
+      const cancelBtn = h("button", { class: "m115-dir-btn", text: "取消" });
+      upBtn.addEventListener("click", () => upDirBrowser());
+      okBtn.addEventListener("click", () => confirmDirBrowser());
+      cancelBtn.addEventListener("click", () => {
+        dirBrowser = null;
+        renderDirView();
+      });
+      body.appendChild(h("div", { class: "m115-dir-bar" }, upBtn, okBtn, cancelBtn));
+      if (dirBrowser.loading) {
+        body.appendChild(h("div", { class: "m115-empty", text: "正在读取目录…" }));
+        return;
+      }
+      if (dirBrowser.error) {
+        body.appendChild(h("div", { class: "m115-empty", text: "加载失败：" + dirBrowser.error }));
+        return;
+      }
+      if (!dirBrowser.dirs.length) {
+        body.appendChild(h("div", { class: "m115-empty", text: "该目录下没有子目录" }));
+        return;
+      }
+      for (const d of dirBrowser.dirs) {
+        const enterBtn = h("button", { class: "m115-dir-enter", text: "进入" });
+        enterBtn.addEventListener("click", () => enterDirBrowser(d));
+        body.appendChild(
+          h(
+            "div",
+            { class: "m115-dir-row" },
+            h("span", { class: "m115-dir-name", title: d.name, text: "📁 " + d.name }),
+            enterBtn
+          )
+        );
+      }
+      return;
+    }
+
+    // 主界面
+    const info = h("div", { class: "m115-dir-info" });
+    if (matchDir && matchDir.cid) {
+      info.appendChild(h("div", { text: "当前选择：" }));
+      info.appendChild(h("div", {}, h("b", { text: matchDir.path || matchDir.name || String(matchDir.cid) })));
+      if (dirMatchStatus.loading) {
+        info.appendChild(h("div", { text: "正在匹配（首次读取目录可能较慢）…" }));
+      } else if (dirMatchStatus.error) {
+        info.appendChild(h("div", { text: "匹配失败：" + dirMatchStatus.error }));
+      } else if (dirMatchStatus.at) {
+        const t = new Date(dirMatchStatus.at).toLocaleTimeString("zh-CN", { hour12: false });
+        info.appendChild(
+          h("div", {
+            text:
+              "页面命中 " + dirMatchStatus.matched + " 个番号（目录名称 " + dirMatchStatus.total +
+              " 条，番号 " + dirMatchStatus.codesCount + " 个；" +
+              (dirMatchStatus.fromCache ? "缓存" : "已刷新") + " " + t + "）" +
+              (dirMatchStatus.truncated ? "，目录过大仅匹配前 20 页" : ""),
+          })
+        );
+      }
+    } else {
+      info.appendChild(
+        h("div", {
+          text: "未选择 115 目录。选择后，当前 javdb 页面上已存在于该目录的番号前会标上红色「【已存在】」。",
+        })
+      );
+    }
+    body.appendChild(info);
+
+    const bar = h("div", { class: "m115-dir-bar" });
+    const selBtn = h("button", {
+      class: "m115-dir-btn primary",
+      text: matchDir && matchDir.cid ? "重新选择目录" : "选择 115 目录",
+    });
+    selBtn.addEventListener("click", () => openDirBrowser());
+    bar.appendChild(selBtn);
+    if (matchDir && matchDir.cid) {
+      const refreshBtn = h("button", { class: "m115-dir-btn", text: "刷新目录" });
+      refreshBtn.addEventListener("click", () => runDirMatch({ force: true }));
+      bar.appendChild(refreshBtn);
+      const clearBtn = h("button", { class: "m115-dir-btn danger", text: "清除选择" });
+      clearBtn.addEventListener("click", () => saveMatchDir(null));
+      bar.appendChild(clearBtn);
+    }
+    body.appendChild(bar);
+  }
 
   /**
    * 转存：通知后台添加离线任务；
@@ -1765,6 +2168,11 @@
       renderExists();
       return;
     }
+    if (activeTab === "dir") {
+      // 当前在「目录匹配」标签页 → 恢复该界面
+      renderDirView();
+      return;
+    }
     // 切回分析视图时重新分析（可能期间短评链接已加载/页面动态内容已变化），避免显示旧列表
     const items = analyzePage();
     lastRender.items = items;
@@ -1929,7 +2337,8 @@
     activeTab = "mag";
     tabMagBtn.className = "m115-tab active";
     tabExistsBtn.className = "m115-tab";
-    panel.classList.remove("m115-tab-exists");
+    tabDirBtn.className = "m115-tab";
+    panel.classList.remove("m115-tab-exists", "m115-tab-dir");
     render(items, title, imageUrl, imageName);
     openPanel();
     refreshCookieStatus();
@@ -1993,6 +2402,18 @@
 
   // 预加载短评（/reviews/lastest）中的磁力链接，供「分析」弹框直接展示
   loadReviewLinks();
+
+  // 目录匹配：恢复上次选择的 115 目录并匹配当前页
+  loadMatchDirFromStorage();
+  // 目录匹配：页面新增番号元素（列表加载/翻页/SPA）时重新匹配（防抖，不重复请求）
+  if (isJavdbHost(location.hostname)) {
+    try {
+      const dirObserver = new MutationObserver(() => scheduleDirMatch(350));
+      dirObserver.observe(document.documentElement, { childList: true, subtree: true });
+    } catch (e) {
+      /* ignore */
+    }
+  }
 
   // 页面加载完成后立刻分析并查重（用户规范）：
   // 已存在 → 红底「番号xxx已存在[于xxx中]」；未保存 → 蓝底「番号xxx未保存」；
@@ -2108,5 +2529,7 @@
         refreshTimer = setTimeout(() => refreshAnalysis(items), 150);
       }
     }
+    // 目录匹配兜底：已选目录时定时检查是否有新番号（番号未变不会发请求）
+    if (matchDir) scheduleDirMatch(200);
   }, 1500);
 })();
