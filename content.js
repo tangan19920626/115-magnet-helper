@@ -1120,7 +1120,20 @@
     }
     .m115-dir-opt input { margin-top: 2px; cursor: pointer; }
     .m115-dir-info b { color: #1d2129; }
-    .m115-dir-crumb { padding: 2px 16px 6px; font-size: 12px; color: #86909c; word-break: break-all; }
+    .m115-crumbbar {
+      display: flex; flex-wrap: wrap; align-items: center; gap: 1px;
+      padding: 2px 16px 6px;
+    }
+    .m115-crumb {
+      border: none; background: none;
+      max-width: 170px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+      font: inherit; font-size: 12px; color: #1677ff; cursor: pointer;
+      padding: 0 2px;
+    }
+    .m115-crumb:hover { text-decoration: underline; }
+    .m115-crumb.cur { color: #1d2129; font-weight: 600; cursor: default; }
+    .m115-crumb.cur:hover { text-decoration: none; }
+    .m115-crumb-sep { font-size: 12px; color: #86909c; padding: 0 1px; }
     .m115-dir-row {
       display: flex; align-items: center; gap: 8px;
       padding: 8px 16px;
@@ -1952,15 +1965,66 @@
     if (activeTab === "dir") renderDirView();
   }
 
-  function openDirBrowser() {
+  /** 当前已选目录的面包屑（兼容旧数据只有 cid/name、没有 crumbs 的情况） */
+  function matchDirCrumbs() {
+    if (!matchDir) return null;
+    if (Array.isArray(matchDir.crumbs) && matchDir.crumbs.length) {
+      return matchDir.crumbs.map((c) => ({ cid: String(c.cid || "0"), name: String(c.name || "") }));
+    }
+    const out = [{ cid: "0", name: "115 根目录" }];
+    if (String(matchDir.cid) !== "0") {
+      out.push({ cid: String(matchDir.cid), name: matchDir.name || String(matchDir.cid) });
+    }
+    return out;
+  }
+
+  /** 渲染可点击面包屑：祖先级可点，当前级不可点（用户规范） */
+  function makeCrumbBar(crumbs, onJump) {
+    const bar = h("div", { class: "m115-crumbbar" });
+    (crumbs || []).forEach((c, i) => {
+      if (i > 0) bar.appendChild(h("span", { class: "m115-crumb-sep", text: "›" }));
+      const label = c.name || String(c.cid || "");
+      const isCurrent = i === crumbs.length - 1;
+      if (isCurrent) {
+        bar.appendChild(h("span", { class: "m115-crumb cur", text: label, title: label }));
+      } else {
+        const btn = h("button", { class: "m115-crumb", text: label, title: "跳转到：" + label });
+        btn.addEventListener("click", () => onJump && onJump(i));
+        bar.appendChild(btn);
+      }
+    });
+    return bar;
+  }
+
+  /**
+   * 打开目录浏览器：传入起始面包屑（默认根目录）。
+   * 重新选择目录时会传入当前选择的面包屑 → 直接从当前目录开始。
+   */
+  function openDirBrowser(crumbs) {
+    let path;
+    if (Array.isArray(crumbs) && crumbs.length) {
+      path = crumbs.map((c) => ({ cid: String(c.cid || "0"), name: String(c.name || "") }));
+    } else {
+      path = [{ cid: "0", name: "115 根目录" }];
+    }
     dirBrowser = {
-      cid: "0",
-      path: [{ cid: "0", name: "115 根目录" }],
+      cid: path[path.length - 1].cid,
+      path,
       dirs: [],
       loading: false,
       error: "",
     };
-    loadDirBrowser("0");
+    loadDirBrowser(dirBrowser.cid);
+  }
+
+  /** 浏览器内面包屑跳转（当前级不可点 → index 必须小于最后一级） */
+  function jumpDirBrowser(index) {
+    if (!dirBrowser) return;
+    if (index < 0 || index >= dirBrowser.path.length - 1) return;
+    dirBrowser.path = dirBrowser.path.slice(0, index + 1);
+    dirBrowser.cid = dirBrowser.path[index].cid;
+    dirBrowser.dirs = [];
+    loadDirBrowser(dirBrowser.cid);
   }
 
   function enterDirBrowser(d) {
@@ -1983,7 +2047,8 @@
     if (!dirBrowser) return;
     const top = dirBrowser.path[dirBrowser.path.length - 1];
     const pathStr = dirBrowser.path.map((p) => p.name).join(" / ");
-    saveMatchDir({ cid: top.cid, name: top.name, path: pathStr });
+    const crumbs = dirBrowser.path.map((p) => ({ cid: String(p.cid), name: String(p.name) }));
+    saveMatchDir({ cid: top.cid, name: top.name, path: pathStr, crumbs });
     dirBrowser = null;
     if (activeTab === "dir") renderDirView();
   }
@@ -1996,8 +2061,7 @@
 
     if (dirBrowser) {
       // 目录浏览界面
-      const pathStr = dirBrowser.path.map((p) => p.name).join(" / ");
-      body.appendChild(h("div", { class: "m115-dir-crumb", text: "路径：" + pathStr }));
+      body.appendChild(makeCrumbBar(dirBrowser.path, (i) => jumpDirBrowser(i)));
       const upBtn = h("button", { class: "m115-dir-btn", text: "← 上一级" });
       const okBtn = h("button", { class: "m115-dir-btn primary", text: "选择此目录" });
       const cancelBtn = h("button", { class: "m115-dir-btn", text: "取消" });
@@ -2039,7 +2103,9 @@
     const info = h("div", { class: "m115-dir-info" });
     if (matchDir && matchDir.cid) {
       info.appendChild(h("div", { text: "当前选择：" }));
-      info.appendChild(h("div", {}, h("b", { text: matchDir.path || matchDir.name || String(matchDir.cid) })));
+      // 完整路径可点击：点某级 → 打开目录浏览器定位到该级（不改变当前选择）
+      const crumbs = matchDirCrumbs() || [];
+      info.appendChild(makeCrumbBar(crumbs, (i) => openDirBrowser(crumbs.slice(0, i + 1))));
       if (dirMatchStatus.loading) {
         info.appendChild(h("div", { text: "正在匹配（首次读取目录可能较慢）…" }));
       } else if (dirMatchStatus.error) {
@@ -2094,7 +2160,10 @@
       class: "m115-dir-btn primary",
       text: matchDir && matchDir.cid ? "重新选择目录" : "选择 115 目录",
     });
-    selBtn.addEventListener("click", () => openDirBrowser());
+    selBtn.addEventListener("click", () => {
+      // 重新选择时从当前已选目录开始（而不是根目录）
+      openDirBrowser(matchDir && matchDir.cid ? matchDirCrumbs() : null);
+    });
     bar.appendChild(selBtn);
     if (matchDir && matchDir.cid) {
       const refreshBtn = h("button", { class: "m115-dir-btn", text: "刷新目录" });
