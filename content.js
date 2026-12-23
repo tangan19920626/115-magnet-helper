@@ -1112,13 +1112,23 @@
     .m115-dir-btn.danger { color: #cf1322; border-color: #ffd4d2; }
     .m115-dir-btn:disabled { opacity: .55; cursor: not-allowed; }
     .m115-dir-info { padding: 4px 16px 6px; font-size: 12px; color: #4e5969; line-height: 1.7; }
-    .m115-dir-opt {
-      display: flex; align-items: flex-start; gap: 6px;
-      padding: 0 16px 6px;
-      font-size: 12px; color: #4e5969; line-height: 1.6;
-      cursor: pointer;
+    .m115-dir-selrow {
+      display: flex; align-items: flex-start; justify-content: space-between; gap: 6px;
+      padding: 2px 0; border-bottom: 1px dashed #f0f0f0;
     }
-    .m115-dir-opt input { margin-top: 2px; cursor: pointer; }
+    .m115-dir-selrow .m115-crumbbar { flex: 1; min-width: 0; padding: 1px 0; }
+    .m115-dir-rowbtns { display: flex; gap: 4px; flex: 0 0 auto; }
+    .m115-dir-rowbtns .m115-dir-btn { padding: 2px 8px; font-size: 11px; }
+    .m115-dir-opt {
+      display: flex; flex-wrap: wrap; align-items: center; gap: 2px 10px;
+      padding: 4px 0 2px;
+      font-size: 12px; color: #4e5969; line-height: 1.6;
+    }
+    .m115-hide-opt {
+      display: inline-flex; align-items: center; gap: 3px;
+      font-size: 12px; color: #4e5969; cursor: pointer;
+    }
+    .m115-dir-tip { font-size: 11px; color: #86909c; padding-top: 2px; }
     .m115-dir-info b { color: #1d2129; }
     .m115-crumbbar {
       display: flex; flex-wrap: wrap; align-items: center; gap: 1px;
@@ -1313,27 +1323,32 @@
   let lastExists = { ok: false, code: "", exists: false, matches: [] };
 
   /* ================= 目录匹配状态（「目录匹配」标签页 + 页面番号标记） ================= */
-  const DIR_MATCH_STORE = "m115MatchDir"; // storage key：{ cid, name, path }
+  const DIR_MATCH_STORE = "m115MatchDirs"; // storage key：已选目录数组 [{cid,name,path,crumbs}]
+  const DIR_MATCH_STORE_LEGACY = "m115MatchDir"; // 旧版单目录（读取时迁移）
   const DIR_MARK_CLASS = "m115-dirmark"; // 页面标记 class：红色【已存在】
-  let matchDir = null; // 当前选择的 115 目录
+  const MAX_MATCH_DIRS = 5; // 最多选择 5 个目录
+  let matchDirs = []; // 当前选择的 115 目录列表
   let dirMatchSig = ""; // 上次匹配的番号签名（避免重复请求）
-  let dirMatchMatched = new Set(); // 上次命中的番号（大写）
+  let dirMatchMatched = new Set(); // 上次命中的番号（大写，所有目录并集）
   let dirMatchBusy = false;
   let dirMatchTimer = null;
   let dirMatchStatus = {
     loading: false,
     error: "",
+    ok: false, // 是否有一次成功的匹配结果（避免失败时误隐藏）
     matched: 0,
     total: 0,
     codesCount: 0,
     truncated: false,
     fromCache: false,
     at: 0,
+    dirs: [], // 每个目录的加载状态 [{cid, ok, error, total, codesCount, truncated, fromCache, fetchedAt}]
   };
   let dirBrowser = null; // 目录浏览界面状态：{ cid, path:[{cid,name}], dirs:[], loading, error }
   const dirBrowseCache = new Map(); // 浏览子目录的小缓存 cid → { dirs, at }
-  const HIDE_EXISTING_STORE = "m115HideExisting"; // storage key：是否隐藏已存在的影片
-  let hideExisting = false; // 是否隐藏当前页已存在于所选目录的影片（详情页只标红不隐藏）
+  const HIDE_MODE_STORE = "m115HideMode"; // storage key：三态隐藏规则
+  const HIDE_MODE_STORE_LEGACY = "m115HideExisting"; // 旧版布尔（读取时迁移）
+  let hideMode = "none"; // "none"=不隐藏，"hide"=隐藏已存在，"only"=只保留已存在（隐藏其余）
 
   /* ================= 交互逻辑 ================= */
 
@@ -1709,8 +1724,8 @@
     }
   }
 
-  /** 页面上方「已隐藏 N 部」提示 */
-  function updateHideHint(count) {
+  /** 页面上方「已隐藏 N 部」提示（按隐藏规则显示不同文案） */
+  function updateHideHint(count, mode) {
     try {
       let hint = document.querySelector(".m115-hide-hint");
       if (!hint) {
@@ -1725,7 +1740,9 @@
         (document.body || document.documentElement).appendChild(hint);
       }
       if (count > 0) {
-        const txt = "已隐藏 " + count + " 部已存在于所选目录的影片";
+        const txt =
+          "已隐藏 " + count + " 部" +
+          (mode === "only" ? "不在所选目录中的" : "已存在于所选目录的") + "影片";
         if (hint.textContent !== txt) hint.textContent = txt;
         if (hint.style.display === "none") hint.style.display = "";
       } else if (hint.style.display !== "none") {
@@ -1736,26 +1753,36 @@
     }
   }
 
-  /**
-   * 隐藏/恢复当前列表页中已存在于所选目录的影片卡片（封面 + 番号整卡隐藏）。
-   * 详情页只标红、不隐藏（用户规范）；复用 dirMatchMatched，不新增请求。
-   */
-  function applyHideExisting() {
+  /** 根据三态隐藏规则（none / hide / only）隐藏或恢复当前列表页影片卡片 */
+  function applyHideRule() {
     if (!isJavdbHost(location.hostname)) return;
     const detailPage = isMovieDetailPage();
     const cards = detailPage ? [] : Array.from(document.querySelectorAll(".movie-list .item"));
-    const useHide = !!(hideExisting && matchDir && matchDir.cid && dirMatchMatched && dirMatchMatched.size);
-    if (useHide && cards.length) ensureHideStyle();
+    const hasDirs = matchDirs.length > 0;
+    const ok = !!(dirMatchStatus && dirMatchStatus.ok === true);
+    const failedDirs = ((dirMatchStatus && dirMatchStatus.dirs) || []).filter((d) => d && d.ok === false).length;
+    // 没选目录 / 无成功结果 / 规则为不隐藏 → 不隐藏；
+    // 规则「只保留已存在」时若部分目录读取失败，为免误隐藏也不隐藏（用户要求稳定）
+    const mode =
+      !hasDirs || !ok || hideMode === "none" || (hideMode === "only" && failedDirs > 0)
+        ? "none"
+        : hideMode;
+    if (mode !== "none" && cards.length) ensureHideStyle();
     let hiddenCount = 0;
     for (const card of cards) {
       let shouldHide = false;
-      if (useHide) {
+      if (mode !== "none") {
         const sav = card.querySelector(".sav-id");
+        let code = "";
         if (sav) {
           const raw = (sav.getAttribute("data-av") || sav.textContent || "").trim();
-          const code = raw.split(/\s+/)[0];
-          if (code && dirMatchMatched.has(code.toUpperCase())) shouldHide = true;
+          code = (raw.split(/\s+/)[0] || "").toUpperCase();
         }
+        if (code) {
+          if (mode === "hide") shouldHide = dirMatchMatched.has(code);
+          else if (mode === "only") shouldHide = !dirMatchMatched.has(code);
+        }
+        // 没有番号的卡片：保持显示（用户规范）
       }
       if (shouldHide) {
         if (!card.classList.contains("m115-hidden-card")) card.classList.add("m115-hidden-card");
@@ -1769,35 +1796,51 @@
       for (const c of document.querySelectorAll(".m115-hidden-card")) c.classList.remove("m115-hidden-card");
       hiddenCount = 0;
     }
-    updateHideHint(hiddenCount);
+    updateHideHint(hiddenCount, mode);
   }
 
-  /** 执行目录匹配：把当前页番号发给后台比对（目录番号集合有缓存），并在页面上打标记 */
+  /** 执行目录匹配：把当前页番号发给后台，与所有已选目录的并集比对，并在页面上打标记 */
   async function runDirMatch(opts) {
     opts = opts || {};
     if (!isJavdbHost(location.hostname)) return;
-    if (!matchDir || !matchDir.cid) {
+    const cids = matchDirs.map((d) => String(d.cid)).filter(Boolean);
+    if (!cids.length) {
       clearDirMarks();
       dirMatchSig = "";
       dirMatchMatched = new Set();
-      applyHideExisting();
+      dirMatchStatus = {
+        loading: false,
+        error: "",
+        ok: false,
+        matched: 0,
+        total: 0,
+        codesCount: 0,
+        truncated: false,
+        fromCache: false,
+        at: 0,
+        dirs: [],
+      };
+      applyHideRule();
       return;
     }
     const entries = collectPageSavCodes();
     const codes = Array.from(new Set(entries.map((e) => e.code)));
-    const sig = String(matchDir.cid) + "|" + codes.slice().sort().join(",");
+    const cidSig = cids.slice().sort().join(",");
+    const sig = cidSig + "|" + codes.slice().sort().join(",");
     // 当前页没有番号 → 不请求后台
     if (!codes.length) {
       clearDirMarks();
       dirMatchSig = sig;
       dirMatchMatched = new Set();
-      applyHideExisting();
+      dirMatchStatus = { ...dirMatchStatus, ok: false, loading: false, error: "", at: 0, dirs: [] };
+      applyHideRule();
       return;
     }
-    // 番号没变且不是强制刷新 → 只补标记（例如页面新增了同番号卡片），不发请求
-    if (!opts.force && sig === dirMatchSig) {
+    const forceCids = Array.isArray(opts.forceCids) ? opts.forceCids.map(String) : [];
+    // 番号/目录没变且不是强制刷新 → 只补标记（例如页面新增了同番号卡片），不发请求
+    if (!opts.force && !forceCids.length && sig === dirMatchSig) {
       for (const e of entries) setSavMarker(e.el, dirMatchMatched.has(e.code.toUpperCase()));
-      applyHideExisting();
+      applyHideRule();
       return;
     }
     if (dirMatchBusy) {
@@ -1809,7 +1852,13 @@
     if (activeTab === "dir") renderDirView();
     let res = null;
     try {
-      res = await sendMessage({ type: "matchDirCodes", cid: matchDir.cid, codes, force: !!opts.force });
+      res = await sendMessage({
+        type: "matchDirCodes",
+        cids,
+        codes,
+        force: !!opts.force,
+        forceCids,
+      });
     } catch (e) {
       res = null;
     }
@@ -1822,29 +1871,33 @@
       dirMatchStatus = {
         loading: false,
         error: "",
+        ok: true,
         matched: matched.size,
         total: res.total || 0,
         codesCount: res.codesCount || 0,
         truncated: !!res.truncated,
         fromCache: !!res.fromCache,
         at: res.fetchedAt || Date.now(),
+        dirs: Array.isArray(res.dirs) ? res.dirs : [],
       };
+      const failed = dirMatchStatus.dirs.filter((d) => d && d.ok === false);
       sendMessage({
         type: "logEvent",
         msg:
-          "目录匹配：页面番号 " + codes.length + " 个，命中 " + matched.size + " 个（目录名称 " +
-          (res.total || 0) + " 条，番号 " + (res.codesCount || 0) + " 个，" +
+          "目录匹配：页面番号 " + codes.length + " 个，命中 " + matched.size + " 个（目录 " + cids.length +
+          " 个，名称 " + (res.total || 0) + " 条，番号 " + (res.codesCount || 0) + " 个，" +
           (res.fromCache ? "缓存" : "已刷新") + "）" +
+          (failed.length ? "；失败目录 " + failed.length + " 个（" + failed.map((d) => d.cid).join(",") + "）" : "") +
           (res.truncated ? "（目录过大，仅匹配前 20 页）" : ""),
       }).catch(() => {});
     } else {
-      dirMatchStatus = { ...dirMatchStatus, loading: false, error: (res && res.error) || "匹配失败" };
+      dirMatchStatus = { ...dirMatchStatus, loading: false, ok: false, error: (res && res.error) || "匹配失败" };
     }
     if (activeTab === "dir") renderDirView();
-    applyHideExisting();
+    applyHideRule();
     // 等待期间页面若出现新番号 → 再跑一次
     const afterSig = Array.from(new Set(collectPageSavCodes().map((e) => e.code))).sort().join(",");
-    if (matchDir && afterSig !== codes.slice().sort().join(",")) scheduleDirMatch(200);
+    if (cids.length && afterSig !== codes.slice().sort().join(",")) scheduleDirMatch(200);
   }
 
   /** 防抖调度目录匹配 */
@@ -1854,74 +1907,137 @@
     dirMatchTimer = setTimeout(() => runDirMatch(), delay || 350);
   }
 
-  /** 保存/清除选择的目录（写 storage；storage.onChanged 会触发重新匹配） */
-  function saveMatchDir(d) {
+  /** 规范化单个目录项（存成 {cid,name,path,crumbs}） */
+  function normalizeDirEntry(d) {
+    if (!d || !d.cid) return null;
+    const crumbs = Array.isArray(d.crumbs)
+      ? d.crumbs.map((c) => ({ cid: String((c && c.cid) || "0"), name: String((c && c.name) || "") }))
+      : [];
+    return {
+      cid: String(d.cid),
+      name: String(d.name || d.cid),
+      path: String(d.path || d.name || d.cid),
+      crumbs,
+    };
+  }
+
+  /** 目录项的面包屑（兼容旧数据没有 crumbs） */
+  function dirCrumbs(d) {
+    if (!d) return [];
+    if (Array.isArray(d.crumbs) && d.crumbs.length) {
+      return d.crumbs.map((c) => ({ cid: String(c.cid || "0"), name: String(c.name || "") }));
+    }
+    const out = [{ cid: "0", name: "115 根目录" }];
+    if (String(d.cid) !== "0") out.push({ cid: String(d.cid), name: d.name || String(d.cid) });
+    return out;
+  }
+
+  /** 把 storage 中的目录数据规范成列表（兼容旧单目录） */
+  function normalizeDirList(list) {
+    return (Array.isArray(list) ? list : []).map(normalizeDirEntry).filter(Boolean).slice(0, MAX_MATCH_DIRS);
+  }
+
+  /** 保存已选目录列表（写 storage；storage.onChanged 会触发重新匹配） */
+  function saveMatchDirs(list) {
+    const dirs = normalizeDirList(list);
     try {
-      if (d && d.cid) chrome.storage.local.set({ [DIR_MATCH_STORE]: d });
+      if (dirs.length) chrome.storage.local.set({ [DIR_MATCH_STORE]: dirs });
       else chrome.storage.local.remove(DIR_MATCH_STORE);
+      chrome.storage.local.remove(DIR_MATCH_STORE_LEGACY);
     } catch (e) {
       /* ignore */
     }
-    matchDir = d && d.cid ? d : null;
+    matchDirs = dirs;
     clearDirMarks();
     dirMatchSig = "";
     dirMatchMatched = new Set();
     dirMatchStatus = {
       loading: false,
       error: "",
+      ok: false,
       matched: 0,
       total: 0,
       codesCount: 0,
       truncated: false,
       fromCache: false,
       at: 0,
+      dirs: [],
     };
-    if (matchDir) scheduleDirMatch(100);
-    applyHideExisting();
+    applyHideRule();
+    if (matchDirs.length) scheduleDirMatch(100);
     if (activeTab === "dir") renderDirView();
   }
 
-  /** 读取已保存的目录选择与隐藏选项 */
+  /** 读取已保存的目录选择与隐藏规则（含旧数据迁移） */
   function loadMatchDirFromStorage() {
     try {
-      chrome.storage.local.get(DIR_MATCH_STORE, (o) => {
-        const d = o && o[DIR_MATCH_STORE];
-        matchDir = d && d.cid ? d : null;
-        if (matchDir) scheduleDirMatch(200);
+      chrome.storage.local.get([DIR_MATCH_STORE, DIR_MATCH_STORE_LEGACY], (o) => {
+        let list = o && Array.isArray(o[DIR_MATCH_STORE]) ? o[DIR_MATCH_STORE] : [];
+        if (!list.length && o && o[DIR_MATCH_STORE_LEGACY]) list = [o[DIR_MATCH_STORE_LEGACY]];
+        matchDirs = normalizeDirList(list);
+        if (matchDirs.length) scheduleDirMatch(200);
         if (activeTab === "dir") renderDirView();
       });
     } catch (e) {
       /* ignore */
     }
     try {
-      chrome.storage.local.get(HIDE_EXISTING_STORE, (o) => {
-        hideExisting = !!(o && o[HIDE_EXISTING_STORE]);
+      chrome.storage.local.get([HIDE_MODE_STORE, HIDE_MODE_STORE_LEGACY], (o) => {
+        let m = o && o[HIDE_MODE_STORE];
+        if (m !== "none" && m !== "hide" && m !== "only") {
+          m = o && o[HIDE_MODE_STORE_LEGACY] ? "hide" : "none";
+        }
+        hideMode = m;
         if (activeTab === "dir") renderDirView();
-        applyHideExisting();
+        applyHideRule();
       });
     } catch (e) {
       /* ignore */
     }
   }
 
-  // 其它标签页/弹框修改了目录选择或隐藏选项 → 同步并重新匹配/套用
+  // 其它标签页/弹框修改了目录选择或隐藏规则 → 同步并重新匹配/套用
   try {
     chrome.storage.onChanged.addListener((changes, area) => {
       if (area !== "local") return;
-      if (changes[HIDE_EXISTING_STORE]) {
-        hideExisting = !!changes[HIDE_EXISTING_STORE].newValue;
-        applyHideExisting();
+      if (changes[HIDE_MODE_STORE] || changes[HIDE_MODE_STORE_LEGACY]) {
+        const nv = changes[HIDE_MODE_STORE] ? changes[HIDE_MODE_STORE].newValue : undefined;
+        if (nv === "none" || nv === "hide" || nv === "only") hideMode = nv;
+        else {
+          const legacyNew = changes[HIDE_MODE_STORE_LEGACY]
+            ? changes[HIDE_MODE_STORE_LEGACY].newValue
+            : undefined;
+          if (legacyNew !== undefined) hideMode = legacyNew ? "hide" : "none";
+        }
+        applyHideRule();
         if (activeTab === "dir") renderDirView();
       }
-      if (!changes[DIR_MATCH_STORE]) return;
-      const d = changes[DIR_MATCH_STORE].newValue;
-      matchDir = d && d.cid ? d : null;
-      clearDirMarks();
-      dirMatchSig = "";
-      dirMatchMatched = new Set();
-      applyHideExisting();
-      if (matchDir) scheduleDirMatch(100);
-      if (activeTab === "dir") renderDirView();
+      if (changes[DIR_MATCH_STORE] || changes[DIR_MATCH_STORE_LEGACY]) {
+        let list = changes[DIR_MATCH_STORE] ? changes[DIR_MATCH_STORE].newValue || [] : [];
+        if ((!Array.isArray(list) || !list.length) && changes[DIR_MATCH_STORE_LEGACY]) {
+          const old = changes[DIR_MATCH_STORE_LEGACY].newValue;
+          if (old) list = [old];
+        }
+        matchDirs = normalizeDirList(list);
+        clearDirMarks();
+        dirMatchSig = "";
+        dirMatchMatched = new Set();
+        dirMatchStatus = {
+          loading: false,
+          error: "",
+          ok: false,
+          matched: 0,
+          total: 0,
+          codesCount: 0,
+          truncated: false,
+          fromCache: false,
+          at: 0,
+          dirs: [],
+        };
+        applyHideRule();
+        if (matchDirs.length) scheduleDirMatch(100);
+        if (activeTab === "dir") renderDirView();
+      }
     });
   } catch (e) {
     /* ignore */
@@ -1963,19 +2079,6 @@
       dirBrowser.error = (res && res.error) || "加载目录失败";
     }
     if (activeTab === "dir") renderDirView();
-  }
-
-  /** 当前已选目录的面包屑（兼容旧数据只有 cid/name、没有 crumbs 的情况） */
-  function matchDirCrumbs() {
-    if (!matchDir) return null;
-    if (Array.isArray(matchDir.crumbs) && matchDir.crumbs.length) {
-      return matchDir.crumbs.map((c) => ({ cid: String(c.cid || "0"), name: String(c.name || "") }));
-    }
-    const out = [{ cid: "0", name: "115 根目录" }];
-    if (String(matchDir.cid) !== "0") {
-      out.push({ cid: String(matchDir.cid), name: matchDir.name || String(matchDir.cid) });
-    }
-    return out;
   }
 
   /** 渲染可点击面包屑：祖先级可点，当前级不可点（用户规范） */
@@ -2046,9 +2149,18 @@
   function confirmDirBrowser() {
     if (!dirBrowser) return;
     const top = dirBrowser.path[dirBrowser.path.length - 1];
+    const cid = String(top.cid);
+    if (matchDirs.some((d) => String(d.cid) === cid)) {
+      showToast("该目录已添加", "info");
+      return;
+    }
+    if (matchDirs.length >= MAX_MATCH_DIRS) {
+      showToast("最多选择 " + MAX_MATCH_DIRS + " 个目录", "error");
+      return;
+    }
     const pathStr = dirBrowser.path.map((p) => p.name).join(" / ");
     const crumbs = dirBrowser.path.map((p) => ({ cid: String(p.cid), name: String(p.name) }));
-    saveMatchDir({ cid: top.cid, name: top.name, path: pathStr, crumbs });
+    saveMatchDirs(matchDirs.concat([{ cid, name: top.name, path: pathStr, crumbs }]));
     dirBrowser = null;
     if (activeTab === "dir") renderDirView();
   }
@@ -2062,8 +2174,10 @@
     if (dirBrowser) {
       // 目录浏览界面
       body.appendChild(makeCrumbBar(dirBrowser.path, (i) => jumpDirBrowser(i)));
+      const already = matchDirs.some((d) => String(d.cid) === String(dirBrowser.cid));
       const upBtn = h("button", { class: "m115-dir-btn", text: "← 上一级" });
-      const okBtn = h("button", { class: "m115-dir-btn primary", text: "选择此目录" });
+      const okBtn = h("button", { class: "m115-dir-btn primary", text: already ? "已添加" : "添加此目录" });
+      okBtn.disabled = already;
       const cancelBtn = h("button", { class: "m115-dir-btn", text: "取消" });
       upBtn.addEventListener("click", () => upDirBrowser());
       okBtn.addEventListener("click", () => confirmDirBrowser());
@@ -2101,23 +2215,40 @@
 
     // 主界面
     const info = h("div", { class: "m115-dir-info" });
-    if (matchDir && matchDir.cid) {
-      info.appendChild(h("div", { text: "当前选择：" }));
-      // 完整路径可点击：点某级 → 打开目录浏览器定位到该级（不改变当前选择）
-      const crumbs = matchDirCrumbs() || [];
-      info.appendChild(makeCrumbBar(crumbs, (i) => openDirBrowser(crumbs.slice(0, i + 1))));
+    if (matchDirs.length) {
+      info.appendChild(
+        h("div", { text: "当前选择（" + matchDirs.length + " / " + MAX_MATCH_DIRS + " 个目录）：" })
+      );
+      // 每个目录一行：面包屑（祖先级可点 → 浏览器定位）+ 单独刷新 / 移除
+      for (const d of matchDirs) {
+        const crumbs = dirCrumbs(d);
+        const row = h("div", { class: "m115-dir-selrow" });
+        row.appendChild(makeCrumbBar(crumbs, (i) => openDirBrowser(crumbs.slice(0, i + 1))));
+        const rBtn = h("button", { class: "m115-dir-btn", text: "刷新" });
+        rBtn.title = "刷新此目录";
+        rBtn.addEventListener("click", () => runDirMatch({ forceCids: [d.cid] }));
+        const xBtn = h("button", { class: "m115-dir-btn danger", text: "移除" });
+        xBtn.title = "从已选目录中移除";
+        xBtn.addEventListener("click", () => {
+          saveMatchDirs(matchDirs.filter((x) => String(x.cid) !== String(d.cid)));
+        });
+        row.appendChild(h("div", { class: "m115-dir-rowbtns" }, rBtn, xBtn));
+        info.appendChild(row);
+      }
       if (dirMatchStatus.loading) {
         info.appendChild(h("div", { text: "正在匹配（首次读取目录可能较慢）…" }));
       } else if (dirMatchStatus.error) {
         info.appendChild(h("div", { text: "匹配失败：" + dirMatchStatus.error }));
       } else if (dirMatchStatus.at) {
         const t = new Date(dirMatchStatus.at).toLocaleTimeString("zh-CN", { hour12: false });
+        const failed = (dirMatchStatus.dirs || []).filter((x) => x && x.ok === false);
         info.appendChild(
           h("div", {
             text:
-              "页面命中 " + dirMatchStatus.matched + " 个番号（目录名称 " + dirMatchStatus.total +
-              " 条，番号 " + dirMatchStatus.codesCount + " 个；" +
+              "页面命中 " + dirMatchStatus.matched + " 个番号（" + matchDirs.length + " 个目录共名称 " +
+              dirMatchStatus.total + " 条，番号 " + dirMatchStatus.codesCount + " 个；" +
               (dirMatchStatus.fromCache ? "缓存" : "已刷新") + " " + t + "）" +
+              (failed.length ? "；" + failed.length + " 个目录读取失败" : "") +
               (dirMatchStatus.truncated ? "，目录过大仅匹配前 20 页" : ""),
           })
         );
@@ -2125,52 +2256,64 @@
     } else {
       info.appendChild(
         h("div", {
-          text: "未选择 115 目录。选择后，当前 javdb 页面上已存在于该目录的番号前会标上红色「【已存在】」。",
+          text: "未选择 115 目录。选择后，当前 javdb 页面上已存在于所选目录的番号前会标上红色「【已存在】」。",
+        })
+      );
+    }
+
+    // 三态隐藏规则（单选）：仅列表页生效；详情页只标红不隐藏
+    const modeRow = h("div", { class: "m115-dir-opt" });
+    modeRow.appendChild(h("span", { text: "隐藏规则：" }));
+    const modes = [
+      ["none", "不隐藏"],
+      ["hide", "隐藏已存在于所选目录的影片"],
+      ["only", "只显示存在于所选目录的影片（隐藏其余）"],
+    ];
+    for (const [val, label] of modes) {
+      const radio = document.createElement("input");
+      radio.type = "radio";
+      radio.name = "m115HideMode";
+      radio.value = val;
+      radio.checked = hideMode === val;
+      radio.disabled = !matchDirs.length;
+      radio.style.cursor = "pointer";
+      radio.addEventListener("change", () => {
+        if (!radio.checked) return;
+        hideMode = val;
+        try {
+          chrome.storage.local.set({ [HIDE_MODE_STORE]: val });
+        } catch (e) {
+          /* ignore */
+        }
+        applyHideRule();
+      });
+      modeRow.appendChild(h("label", { class: "m115-hide-opt" }, radio, document.createTextNode(" " + label)));
+    }
+    if (!matchDirs.length) modeRow.style.opacity = "0.55";
+    info.appendChild(modeRow);
+    if (matchDirs.length) {
+      info.appendChild(
+        h("div", {
+          class: "m115-dir-tip",
+          text: "列表页命中整卡隐藏（番号+封面）；详情页只标红不隐藏；没有番号的卡片保持显示。",
         })
       );
     }
     body.appendChild(info);
 
-    // «隐藏已存在影片» 选项（仅列表页生效；详情页只标红不隐藏）
-    const hideInput = document.createElement("input");
-    hideInput.type = "checkbox";
-    hideInput.checked = !!hideExisting;
-    hideInput.disabled = !(matchDir && matchDir.cid);
-    hideInput.style.cursor = "pointer";
-    hideInput.addEventListener("change", () => {
-      hideExisting = !!hideInput.checked;
-      try {
-        chrome.storage.local.set({ [HIDE_EXISTING_STORE]: hideExisting });
-      } catch (e) {
-        /* ignore */
-      }
-      applyHideExisting();
-    });
-    const hideLabel = h(
-      "label",
-      { class: "m115-dir-opt" },
-      hideInput,
-      document.createTextNode(" 隐藏已存在于所选目录的影片（番号 + 封面整卡隐藏；详情页只标红）")
-    );
-    if (!(matchDir && matchDir.cid)) hideLabel.style.opacity = "0.55";
-    body.appendChild(hideLabel);
-
     const bar = h("div", { class: "m115-dir-bar" });
-    const selBtn = h("button", {
-      class: "m115-dir-btn primary",
-      text: matchDir && matchDir.cid ? "重新选择目录" : "选择 115 目录",
-    });
-    selBtn.addEventListener("click", () => {
-      // 重新选择时从当前已选目录开始（而不是根目录）
-      openDirBrowser(matchDir && matchDir.cid ? matchDirCrumbs() : null);
-    });
-    bar.appendChild(selBtn);
-    if (matchDir && matchDir.cid) {
+    const addBtn = h("button", { class: "m115-dir-btn primary", text: "添加目录" });
+    addBtn.disabled = matchDirs.length >= MAX_MATCH_DIRS;
+    addBtn.title = addBtn.disabled ? "最多选择 " + MAX_MATCH_DIRS + " 个目录" : "选择要添加的 115 目录";
+    addBtn.addEventListener("click", () => openDirBrowser());
+    bar.appendChild(addBtn);
+    if (matchDirs.length) {
       const refreshBtn = h("button", { class: "m115-dir-btn", text: "刷新目录" });
+      refreshBtn.title = "刷新全部已选目录";
       refreshBtn.addEventListener("click", () => runDirMatch({ force: true }));
       bar.appendChild(refreshBtn);
       const clearBtn = h("button", { class: "m115-dir-btn danger", text: "清除选择" });
-      clearBtn.addEventListener("click", () => saveMatchDir(null));
+      clearBtn.addEventListener("click", () => saveMatchDirs([]));
       bar.appendChild(clearBtn);
     }
     body.appendChild(bar);
@@ -2734,6 +2877,6 @@
       }
     }
     // 目录匹配兜底：已选目录时定时检查是否有新番号（番号未变不会发请求）
-    if (matchDir) scheduleDirMatch(200);
+    if (matchDirs.length) scheduleDirMatch(200);
   }, 1500);
 })();

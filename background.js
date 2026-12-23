@@ -1158,7 +1158,7 @@ async function fetchHtmlForContent(url) {
 
 /* ================= 115 目录匹配（当前页番号是否存在于选中目录） ================= */
 
-const DIR_CODES_KEY = "m115DirCodes";
+const DIR_CODES_KEY = "m115DirCodesMap"; // { [cid]: { codes, total, truncated, fetchedAt } }
 const DIR_CODES_TTL = 15 * 60 * 1000; // 缓存 15 分钟
 const DIR_LIST_LIMIT = 1150;
 const DIR_MAX_PAGES = 20; // 超大目录最多翻 20 页（约 2.3 万条）
@@ -1223,21 +1223,23 @@ async function listAllDirNames(cid) {
   return { names, total: total || names.length, truncated };
 }
 
-let dirCodesMem = null; // { cid, set, codes, total, truncated, fetchedAt }
+let dirCodesMem = new Map(); // cid → { cid, set, codes, total, truncated, fetchedAt }
 
-/** 获取目录的番号集合（内存 + storage 缓存；force 强制重新拉取） */
+/** 获取单个目录的番号集合（内存 + storage 缓存；force 强制重新拉取） */
 async function getDirCodeSet(cid, force) {
   const key = String(cid || "0");
   const now = Date.now();
   if (!force) {
-    if (dirCodesMem && dirCodesMem.cid === key && now - dirCodesMem.fetchedAt < DIR_CODES_TTL) {
-      return { ...dirCodesMem, fromCache: true };
+    const mem = dirCodesMem.get(key);
+    if (mem && now - mem.fetchedAt < DIR_CODES_TTL) {
+      return { ...mem, fromCache: true };
     }
     try {
       const st = await chrome.storage.local.get(DIR_CODES_KEY);
-      const rec = st && st[DIR_CODES_KEY];
-      if (rec && rec.cid === key && now - rec.fetchedAt < DIR_CODES_TTL && Array.isArray(rec.codes)) {
-        const mem = {
+      const map = (st && st[DIR_CODES_KEY]) || {};
+      const rec = map[key];
+      if (rec && now - rec.fetchedAt < DIR_CODES_TTL && Array.isArray(rec.codes)) {
+        const mem2 = {
           cid: key,
           set: new Set(rec.codes),
           codes: rec.codes,
@@ -1245,8 +1247,8 @@ async function getDirCodeSet(cid, force) {
           truncated: !!rec.truncated,
           fetchedAt: rec.fetchedAt,
         };
-        dirCodesMem = mem;
-        return { ...mem, fromCache: true };
+        dirCodesMem.set(key, mem2);
+        return { ...mem2, fromCache: true };
       }
     } catch (e) {
       /* ignore */
@@ -1263,21 +1265,74 @@ async function getDirCodeSet(cid, force) {
     truncated: !!r.truncated,
     fetchedAt: now,
   };
-  dirCodesMem = mem;
+  dirCodesMem.set(key, mem);
+  // 持久化：map cid → 记录，最多保留 20 个目录（按时间淘汰旧的）
   try {
-    await chrome.storage.local.set({
-      [DIR_CODES_KEY]: {
-        cid: key,
-        codes,
-        total: mem.total,
-        truncated: mem.truncated,
-        fetchedAt: now,
-      },
-    });
+    const st = await chrome.storage.local.get(DIR_CODES_KEY);
+    const map = Object.assign({}, (st && st[DIR_CODES_KEY]) || {});
+    map[key] = { codes, total: mem.total, truncated: mem.truncated, fetchedAt: now };
+    const keys = Object.keys(map);
+    if (keys.length > 20) {
+      keys.sort((a, b) => (map[a].fetchedAt || 0) - (map[b].fetchedAt || 0));
+      while (keys.length > 20) delete map[keys.shift()];
+    }
+    await chrome.storage.local.set({ [DIR_CODES_KEY]: map });
   } catch (e) {
     /* ignore */
   }
   return { ...mem, fromCache: false };
+}
+
+/**
+ * 多目录匹配：逐个目录确保番号集合（带缓存），合并为并集后与页面番号比对。
+ * opts: { force: 全部强制刷新, forceCids: [cid] 仅强制刷新这些目录 }
+ * 单个目录失败不影响其它目录（返回 dirs 状态数组）。
+ */
+async function matchDirCodesMulti(cids, codes, opts) {
+  opts = opts || {};
+  const list = Array.from(new Set((cids || []).map((c) => String(c || "")))).filter(Boolean);
+  const forceCids = new Set((opts.forceCids || []).map((c) => String(c || "")));
+  const unionSet = new Set();
+  const dirs = [];
+  let total = 0;
+  let codesCount = 0;
+  let truncated = false;
+  let fromCache = true;
+  let maxFetchedAt = 0;
+  for (const cid of list) {
+    try {
+      const r = await getDirCodeSet(cid, !!opts.force || forceCids.has(cid));
+      for (const c of r.set) unionSet.add(c);
+      dirs.push({
+        cid,
+        ok: true,
+        total: r.total || 0,
+        codesCount: r.codes.length,
+        truncated: !!r.truncated,
+        fromCache: !!r.fromCache,
+        fetchedAt: r.fetchedAt || 0,
+      });
+      total += r.total || 0;
+      codesCount += r.codes.length;
+      if (r.truncated) truncated = true;
+      if (!r.fromCache) fromCache = false;
+      if ((r.fetchedAt || 0) > maxFetchedAt) maxFetchedAt = r.fetchedAt || 0;
+    } catch (e) {
+      dirs.push({ cid, ok: false, error: e && e.message ? e.message : String(e) });
+      fromCache = false;
+    }
+  }
+  const matched = (codes || []).filter((c) => unionSet.has(String(c).toLowerCase()));
+  return {
+    ok: true,
+    matched,
+    total,
+    codesCount,
+    truncated,
+    fetchedAt: maxFetchedAt || Date.now(),
+    fromCache,
+    dirs,
+  };
 }
 
 /** 浏览 115 目录：列出子目录（有 uid 的是文件 → 过滤掉） */
@@ -1483,23 +1538,17 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
 
-  // 目录匹配：判断当前页番号是否在选中目录中（目录番号集合带缓存）
+  // 目录匹配：判断当前页番号是否在选中目录中（多目录并集；目录番号集合带缓存）
   if (msg.type === "matchDirCodes") {
-    const cid = String(msg.cid || "0");
+    const cids = Array.isArray(msg.cids)
+      ? msg.cids.map((c) => String(c || ""))
+      : msg.cid
+        ? [String(msg.cid)]
+        : [];
     const codes = Array.isArray(msg.codes) ? msg.codes.map((c) => String(c || "")) : [];
-    getDirCodeSet(cid, !!msg.force)
-      .then((r) => {
-        const matched = codes.filter((c) => r.set.has(c.toLowerCase()));
-        sendResponse({
-          ok: true,
-          matched,
-          total: r.total,
-          truncated: r.truncated,
-          fetchedAt: r.fetchedAt,
-          fromCache: r.fromCache,
-          codesCount: r.codes.length,
-        });
-      })
+    const forceCids = Array.isArray(msg.forceCids) ? msg.forceCids.map((c) => String(c || "")) : [];
+    matchDirCodesMulti(cids, codes, { force: !!msg.force, forceCids })
+      .then(sendResponse)
       .catch((e) => sendResponse({ ok: false, error: String(e && e.message ? e.message : e) }));
     return true;
   }
