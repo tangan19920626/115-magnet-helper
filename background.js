@@ -1163,6 +1163,14 @@ const DIR_CODES_TTL = 15 * 60 * 1000; // 缓存 15 分钟
 const DIR_LIST_LIMIT = 1150;
 const DIR_MAX_PAGES = 20; // 超大目录最多翻 20 页（约 2.3 万条）
 
+// 「遍历子目录」上限（用户确认：200 目录 / 300 页 / 8 层 / 90 秒）
+const DIR_REC_KEY_SUFFIX = "|rec"; // 递归结果缓存 key 后缀（与直接子项区分）
+const DIR_REC_MAX_DIRS = 200;
+const DIR_REC_MAX_PAGES = 300;
+const DIR_REC_MAX_DEPTH = 8;
+const DIR_REC_TIME_BUDGET = 90 * 1000;
+const DIR_REC_STORAGE_MAX_CODES = 30000; // 递归番号超过此数量只放内存，不落盘（用户确认）
+
 /**
  * 由目录内名称构建「番号集合」：**只认名称开头的番号**（用户规范）。
  * 如 "START-689 标题.mp4" → "start-689"；"MIAA-123-C …" → "miaa-123" 与 "miaa-123-c"。
@@ -1184,13 +1192,24 @@ function buildDirCodeSet(names) {
   return set;
 }
 
-/** 分页获取目录下所有条目名称（文件 + 子目录） */
-async function listAllDirNames(cid) {
-  const names = [];
+/**
+ * 分页列出目录条目（文件 + 子目录，含 isDir/cid）。
+ * budget（可选）：{ pagesLeft } 全局页数预算；每拉一页减 1，用尽时标记 truncated 并停止。
+ */
+async function listDirEntriesPaged(cid, budget) {
+  const entries = [];
   let offset = 0;
   let total = 0;
   let truncated = false;
   for (let page = 0; page < DIR_MAX_PAGES; page++) {
+    if (budget) {
+      if (budget.pagesLeft <= 0) {
+        budget.truncated = true;
+        truncated = true;
+        break;
+      }
+      budget.pagesLeft--;
+    }
     const q = new URLSearchParams({
       aid: "1",
       cid: String(cid || "0"),
@@ -1213,21 +1232,91 @@ async function listAllDirNames(cid) {
     }
     const data = Array.isArray(json.data) ? json.data : [];
     if (page === 0 && json.count !== undefined && json.count !== null) total = Number(json.count) || 0;
-    for (const f of data) names.push(String(f.n || ""));
+    for (const f of data) {
+      const hasUid = f.uid !== undefined && f.uid !== null && f.uid !== "";
+      entries.push({ n: String(f.n || ""), cid: String(f.cid || ""), isDir: !hasUid });
+    }
     offset += data.length;
     if (!data.length) break;
     if (total && offset >= total) break;
     if (data.length < DIR_LIST_LIMIT) break;
     if (page === DIR_MAX_PAGES - 1) truncated = true;
   }
-  return { names, total: total || names.length, truncated };
+  return { entries, total: total || entries.length, truncated };
+}
+
+/**
+ * 递归遍历 rootCid 及其所有子目录，收集名称对应的番号集合（用户规范）。
+ * 防死循环/重复：visited 集合（同一 cid 只处理一次）；硬上限：目录数/页数/深度/时间。
+ * 单个子目录读取失败 → 记入 failed 并跳过，不中断整体。
+ * progress 回调：{ dirsVisited, entriesCount, cid }（由消息处理层节流后推送给页面）。
+ */
+async function collectRecursiveCodes(rootCid, budget, progress) {
+  const names = [];
+  const visited = new Set();
+  const queue = [{ cid: String(rootCid || "0"), depth: 0 }];
+  let dirsVisited = 0;
+  let entriesCount = 0;
+  while (queue.length) {
+    if (Date.now() - budget.startedAt > DIR_REC_TIME_BUDGET) {
+      budget.truncated = true;
+      break;
+    }
+    if (budget.dirsLeft <= 0) {
+      budget.truncated = true;
+      break;
+    }
+    const cur = queue.shift();
+    const cid = cur.cid;
+    if (!cid || visited.has(cid)) continue; // 防循环 / 防重复
+    visited.add(cid);
+    budget.dirsLeft--;
+    dirsVisited++;
+    let r = null;
+    try {
+      r = await listDirEntriesPaged(cid, budget);
+    } catch (e) {
+      budget.failed.push({ cid, error: e && e.message ? e.message : String(e) });
+      if (progress) progress({ dirsVisited, entriesCount, cid });
+      continue;
+    }
+    if (r.truncated) budget.truncated = true;
+    entriesCount += r.entries.length;
+    for (const e of r.entries) {
+      names.push(e.n);
+      if (e.isDir && e.cid) {
+        if (cur.depth >= DIR_REC_MAX_DEPTH) {
+          budget.truncated = true; // 深度上限：不再下钻
+        } else if (!visited.has(e.cid)) {
+          queue.push({ cid: e.cid, depth: cur.depth + 1 });
+        }
+      }
+    }
+    if (progress) progress({ dirsVisited, entriesCount, cid });
+    if (budget.pagesLeft <= 0) {
+      budget.truncated = true;
+      break;
+    }
+  }
+  return {
+    set: buildDirCodeSet(names),
+    entriesCount,
+    dirsVisited,
+    truncated: !!budget.truncated,
+    failed: budget.failed || [],
+  };
 }
 
 let dirCodesMem = new Map(); // cid → { cid, set, codes, total, truncated, fetchedAt }
 
-/** 获取单个目录的番号集合（内存 + storage 缓存；force 强制重新拉取） */
-async function getDirCodeSet(cid, force) {
-  const key = String(cid || "0");
+/**
+ * 获取单个目录的番号集合（内存 + storage 缓存；force 强制重新拉取）。
+ * recursive=true → 遍历该目录所有子目录（缓存 key 加 |rec 后缀，与直接子项区分）。
+ * progress（仅递归）：遍历进度回调。
+ */
+async function getDirCodeSet(cid, force, recursive, progress, sharedBudget) {
+  const rootCid = String(cid || "0");
+  const key = recursive ? rootCid + DIR_REC_KEY_SUFFIX : rootCid;
   const now = Date.now();
   if (!force) {
     const mem = dirCodesMem.get(key);
@@ -1241,11 +1330,15 @@ async function getDirCodeSet(cid, force) {
       if (rec && now - rec.fetchedAt < DIR_CODES_TTL && Array.isArray(rec.codes)) {
         const mem2 = {
           cid: key,
+          rootCid,
+          recursive: !!recursive,
           set: new Set(rec.codes),
           codes: rec.codes,
           total: rec.total || 0,
           truncated: !!rec.truncated,
           fetchedAt: rec.fetchedAt,
+          dirsVisited: rec.dirsVisited || 0,
+          failed: rec.failed || [],
         };
         dirCodesMem.set(key, mem2);
         return { ...mem2, fromCache: true };
@@ -1254,44 +1347,83 @@ async function getDirCodeSet(cid, force) {
       /* ignore */
     }
   }
-  const r = await listAllDirNames(key);
-  const set = buildDirCodeSet(r.names);
+  let set;
+  let total;
+  let truncated;
+  let dirsVisited = 0;
+  let failed = [];
+  if (recursive) {
+    // 预算由调用方（matchDirCodesMulti）在所有已选目录间共享；单目录调用时自建
+    const budget = sharedBudget || {
+      pagesLeft: DIR_REC_MAX_PAGES,
+      dirsLeft: DIR_REC_MAX_DIRS,
+      startedAt: now,
+      truncated: false,
+      failed: [],
+    };
+    const r2 = await collectRecursiveCodes(rootCid, budget, progress);
+    set = r2.set;
+    total = r2.entriesCount;
+    truncated = !!r2.truncated;
+    dirsVisited = r2.dirsVisited;
+    failed = r2.failed || [];
+  } else {
+    const r = await listDirEntriesPaged(rootCid);
+    set = buildDirCodeSet(r.entries.map((e) => e.n));
+    total = r.total;
+    truncated = !!r.truncated;
+  }
   const codes = Array.from(set);
   const mem = {
     cid: key,
+    rootCid,
+    recursive: !!recursive,
     set,
     codes,
-    total: r.total,
-    truncated: !!r.truncated,
+    total,
+    truncated: !!truncated,
     fetchedAt: now,
+    dirsVisited,
+    failed,
   };
   dirCodesMem.set(key, mem);
-  // 持久化：map cid → 记录，最多保留 20 个目录（按时间淘汰旧的）
-  try {
-    const st = await chrome.storage.local.get(DIR_CODES_KEY);
-    const map = Object.assign({}, (st && st[DIR_CODES_KEY]) || {});
-    map[key] = { codes, total: mem.total, truncated: mem.truncated, fetchedAt: now };
-    const keys = Object.keys(map);
-    if (keys.length > 20) {
-      keys.sort((a, b) => (map[a].fetchedAt || 0) - (map[b].fetchedAt || 0));
-      while (keys.length > 20) delete map[keys.shift()];
+  // 持久化：map key → 记录，最多保留 20 个；递归结果过大的只放内存（用户确认）
+  if (!recursive || codes.length <= DIR_REC_STORAGE_MAX_CODES) {
+    try {
+      const st = await chrome.storage.local.get(DIR_CODES_KEY);
+      const map = Object.assign({}, (st && st[DIR_CODES_KEY]) || {});
+      map[key] = {
+        codes,
+        total: mem.total,
+        truncated: mem.truncated,
+        fetchedAt: now,
+        dirsVisited,
+        failed,
+      };
+      const keys = Object.keys(map);
+      if (keys.length > 20) {
+        keys.sort((a, b) => (map[a].fetchedAt || 0) - (map[b].fetchedAt || 0));
+        while (keys.length > 20) delete map[keys.shift()];
+      }
+      await chrome.storage.local.set({ [DIR_CODES_KEY]: map });
+    } catch (e) {
+      /* ignore */
     }
-    await chrome.storage.local.set({ [DIR_CODES_KEY]: map });
-  } catch (e) {
-    /* ignore */
   }
   return { ...mem, fromCache: false };
 }
 
 /**
  * 多目录匹配：逐个目录确保番号集合（带缓存），合并为并集后与页面番号比对。
- * opts: { force: 全部强制刷新, forceCids: [cid] 仅强制刷新这些目录 }
+ * opts: { force: 全部强制刷新, forceCids: [cid] 仅强制刷新这些目录,
+ *         recursive: 是否遍历子目录, progress: 遍历进度回调 }
  * 单个目录失败不影响其它目录（返回 dirs 状态数组）。
  */
 async function matchDirCodesMulti(cids, codes, opts) {
   opts = opts || {};
   const list = Array.from(new Set((cids || []).map((c) => String(c || "")))).filter(Boolean);
   const forceCids = new Set((opts.forceCids || []).map((c) => String(c || "")));
+  const recursive = !!opts.recursive;
   const unionSet = new Set();
   const dirs = [];
   let total = 0;
@@ -1299,9 +1431,37 @@ async function matchDirCodesMulti(cids, codes, opts) {
   let truncated = false;
   let fromCache = true;
   let maxFetchedAt = 0;
+  // 递归遍历预算：所有已选目录共享（200 目录 / 300 页 / 90 秒）
+  const recBudget = recursive
+    ? {
+        pagesLeft: DIR_REC_MAX_PAGES,
+        dirsLeft: DIR_REC_MAX_DIRS,
+        startedAt: Date.now(),
+        truncated: false,
+        failed: [],
+      }
+    : null;
+  // 进度偏移：多目录时进度累计显示
+  let progressBaseDirs = 0;
+  let progressBaseEntries = 0;
+  const progress = opts.progress
+    ? (p) => {
+        opts.progress({
+          dirsVisited: progressBaseDirs + ((p && p.dirsVisited) || 0),
+          entriesCount: progressBaseEntries + ((p && p.entriesCount) || 0),
+          cid: (p && p.cid) || "",
+        });
+      }
+    : null;
   for (const cid of list) {
     try {
-      const r = await getDirCodeSet(cid, !!opts.force || forceCids.has(cid));
+      const r = await getDirCodeSet(
+        cid,
+        !!opts.force || forceCids.has(cid),
+        recursive,
+        progress,
+        recBudget
+      );
       for (const c of r.set) unionSet.add(c);
       dirs.push({
         cid,
@@ -1311,12 +1471,16 @@ async function matchDirCodesMulti(cids, codes, opts) {
         truncated: !!r.truncated,
         fromCache: !!r.fromCache,
         fetchedAt: r.fetchedAt || 0,
+        dirsVisited: r.dirsVisited || 0,
+        failedCount: (r.failed || []).length,
       });
       total += r.total || 0;
       codesCount += r.codes.length;
       if (r.truncated) truncated = true;
       if (!r.fromCache) fromCache = false;
       if ((r.fetchedAt || 0) > maxFetchedAt) maxFetchedAt = r.fetchedAt || 0;
+      progressBaseDirs += r.dirsVisited || 0;
+      progressBaseEntries += r.total || 0;
     } catch (e) {
       dirs.push({ cid, ok: false, error: e && e.message ? e.message : String(e) });
       fromCache = false;
@@ -1331,6 +1495,7 @@ async function matchDirCodesMulti(cids, codes, opts) {
     truncated,
     fetchedAt: maxFetchedAt || Date.now(),
     fromCache,
+    recursive,
     dirs,
   };
 }
@@ -1547,8 +1712,47 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         : [];
     const codes = Array.isArray(msg.codes) ? msg.codes.map((c) => String(c || "")) : [];
     const forceCids = Array.isArray(msg.forceCids) ? msg.forceCids.map((c) => String(c || "")) : [];
-    matchDirCodesMulti(cids, codes, { force: !!msg.force, forceCids })
-      .then(sendResponse)
+    // 遍历子目录时的实时进度：节流后推送给发起请求的标签页（接收：dirProgress）
+    const tabId = sender.tab && sender.tab.id;
+    let lastProgressAt = 0;
+    const progress = (p) => {
+      if (!tabId) return;
+      const now = Date.now();
+      if (now - lastProgressAt < 600) return;
+      lastProgressAt = now;
+      try {
+        chrome.tabs.sendMessage(
+          tabId,
+          {
+            type: "dirProgress",
+            dirsVisited: (p && p.dirsVisited) || 0,
+            entriesCount: (p && p.entriesCount) || 0,
+            cid: (p && p.cid) || "",
+          },
+          () => {
+            void chrome.runtime.lastError;
+          }
+        );
+      } catch (e) {
+        /* ignore */
+      }
+    };
+    matchDirCodesMulti(cids, codes, {
+      force: !!msg.force,
+      forceCids,
+      recursive: !!msg.recursive,
+      progress,
+    })
+      .then((r) => {
+        if (r && r.recursive) {
+          appendLog(
+            r.truncated ? "info" : "info",
+            "目录匹配（含子目录）：目录 " + cids.length + " 个，番号 " + (r.codesCount || 0) +
+              " 个" + (r.truncated ? "（达到遍历上限，已截断）" : "")
+          );
+        }
+        sendResponse(r);
+      })
       .catch((e) => sendResponse({ ok: false, error: String(e && e.message ? e.message : e) }));
     return true;
   }

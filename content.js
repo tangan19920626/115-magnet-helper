@@ -1349,6 +1349,9 @@
   const HIDE_MODE_STORE = "m115HideMode"; // storage key：三态隐藏规则
   const HIDE_MODE_STORE_LEGACY = "m115HideExisting"; // 旧版布尔（读取时迁移）
   let hideMode = "none"; // "none"=不隐藏，"hide"=隐藏已存在，"only"=只保留已存在（隐藏其余）
+  const MATCH_RECURSIVE_STORE = "m115MatchRecursive"; // storage key：是否遍历子目录
+  let matchRecursive = false; // 是否遍历所选目录的所有子目录（默认关）
+  let dirMatchProgress = { dirsVisited: 0, entriesCount: 0 }; // 递归遍历进度（后台推送）
 
   /* ================= 交互逻辑 ================= */
 
@@ -1760,13 +1763,11 @@
     const cards = detailPage ? [] : Array.from(document.querySelectorAll(".movie-list .item"));
     const hasDirs = matchDirs.length > 0;
     const ok = !!(dirMatchStatus && dirMatchStatus.ok === true);
-    const failedDirs = ((dirMatchStatus && dirMatchStatus.dirs) || []).filter((d) => d && d.ok === false).length;
-    // 没选目录 / 无成功结果 / 规则为不隐藏 → 不隐藏；
-    // 规则「只保留已存在」时若部分目录读取失败，为免误隐藏也不隐藏（用户要求稳定）
-    const mode =
-      !hasDirs || !ok || hideMode === "none" || (hideMode === "only" && failedDirs > 0)
-        ? "none"
-        : hideMode;
+    const dirs = (dirMatchStatus && dirMatchStatus.dirs) || [];
+    const allFailed = dirs.length > 0 && dirs.every((d) => d && d.ok === false);
+    // 没选目录 / 无成功结果 / 全部目录读取失败 / 规则为不隐藏 → 不隐藏；
+    // 部分目录失败或遍历被截断时「只保留已存在」仍继续隐藏（用户确认）
+    const mode = !hasDirs || !ok || allFailed || hideMode === "none" ? "none" : hideMode;
     if (mode !== "none" && cards.length) ensureHideStyle();
     let hiddenCount = 0;
     for (const card of cards) {
@@ -1826,7 +1827,7 @@
     const entries = collectPageSavCodes();
     const codes = Array.from(new Set(entries.map((e) => e.code)));
     const cidSig = cids.slice().sort().join(",");
-    const sig = cidSig + "|" + codes.slice().sort().join(",");
+    const sig = cidSig + "|" + (matchRecursive ? "r" : "d") + "|" + codes.slice().sort().join(",");
     // 当前页没有番号 → 不请求后台
     if (!codes.length) {
       clearDirMarks();
@@ -1849,6 +1850,7 @@
     }
     dirMatchBusy = true;
     dirMatchStatus = { ...dirMatchStatus, loading: true, error: "" };
+    dirMatchProgress = { dirsVisited: 0, entriesCount: 0 };
     if (activeTab === "dir") renderDirView();
     let res = null;
     try {
@@ -1858,6 +1860,7 @@
         codes,
         force: !!opts.force,
         forceCids,
+        recursive: !!matchRecursive,
       });
     } catch (e) {
       res = null;
@@ -1884,11 +1887,11 @@
       sendMessage({
         type: "logEvent",
         msg:
-          "目录匹配：页面番号 " + codes.length + " 个，命中 " + matched.size + " 个（目录 " + cids.length +
-          " 个，名称 " + (res.total || 0) + " 条，番号 " + (res.codesCount || 0) + " 个，" +
-          (res.fromCache ? "缓存" : "已刷新") + "）" +
+          "目录匹配" + (matchRecursive ? "（含子目录）" : "") + "：页面番号 " + codes.length + " 个，命中 " + matched.size +
+          " 个（目录 " + cids.length + " 个，名称 " + (res.total || 0) + " 条，番号 " + (res.codesCount || 0) +
+          " 个，" + (res.fromCache ? "缓存" : "已刷新") + "）" +
           (failed.length ? "；失败目录 " + failed.length + " 个（" + failed.map((d) => d.cid).join(",") + "）" : "") +
-          (res.truncated ? "（目录过大，仅匹配前 20 页）" : ""),
+          (res.truncated ? "（达到遍历上限，已截断）" : ""),
       }).catch(() => {});
     } else {
       dirMatchStatus = { ...dirMatchStatus, loading: false, ok: false, error: (res && res.error) || "匹配失败" };
@@ -1994,12 +1997,26 @@
     } catch (e) {
       /* ignore */
     }
+    try {
+      chrome.storage.local.get(MATCH_RECURSIVE_STORE, (o) => {
+        matchRecursive = !!(o && o[MATCH_RECURSIVE_STORE]);
+        if (activeTab === "dir") renderDirView();
+      });
+    } catch (e) {
+      /* ignore */
+    }
   }
 
   // 其它标签页/弹框修改了目录选择或隐藏规则 → 同步并重新匹配/套用
   try {
     chrome.storage.onChanged.addListener((changes, area) => {
       if (area !== "local") return;
+      if (changes[MATCH_RECURSIVE_STORE]) {
+        matchRecursive = !!changes[MATCH_RECURSIVE_STORE].newValue;
+        dirMatchSig = "";
+        if (matchDirs.length) scheduleDirMatch(100);
+        if (activeTab === "dir") renderDirView();
+      }
       if (changes[HIDE_MODE_STORE] || changes[HIDE_MODE_STORE_LEGACY]) {
         const nv = changes[HIDE_MODE_STORE] ? changes[HIDE_MODE_STORE].newValue : undefined;
         if (nv === "none" || nv === "hide" || nv === "only") hideMode = nv;
@@ -2236,20 +2253,29 @@
         info.appendChild(row);
       }
       if (dirMatchStatus.loading) {
-        info.appendChild(h("div", { text: "正在匹配（首次读取目录可能较慢）…" }));
+        const p = dirMatchProgress || { dirsVisited: 0, entriesCount: 0 };
+        const txt = matchRecursive
+          ? "正在遍历子目录…" +
+            (p.dirsVisited || p.entriesCount
+              ? "（已访问 " + (p.dirsVisited || 0) + " 个目录，收集 " + (p.entriesCount || 0) + " 条名称）"
+              : "（首次读取目录可能较慢）")
+          : "正在匹配（首次读取目录可能较慢）…";
+        info.appendChild(h("div", { text: txt }));
       } else if (dirMatchStatus.error) {
         info.appendChild(h("div", { text: "匹配失败：" + dirMatchStatus.error }));
       } else if (dirMatchStatus.at) {
         const t = new Date(dirMatchStatus.at).toLocaleTimeString("zh-CN", { hour12: false });
         const failed = (dirMatchStatus.dirs || []).filter((x) => x && x.ok === false);
+        const visited = (dirMatchStatus.dirs || []).reduce((n, d) => n + ((d && d.dirsVisited) || 0), 0);
         info.appendChild(
           h("div", {
             text:
-              "页面命中 " + dirMatchStatus.matched + " 个番号（" + matchDirs.length + " 个目录共名称 " +
+              "页面命中 " + dirMatchStatus.matched + " 个番号（" + matchDirs.length + " 个目录" +
+              (matchRecursive ? "，已遍历子目录 " + visited + " 个" : "") + "，共名称 " +
               dirMatchStatus.total + " 条，番号 " + dirMatchStatus.codesCount + " 个；" +
               (dirMatchStatus.fromCache ? "缓存" : "已刷新") + " " + t + "）" +
               (failed.length ? "；" + failed.length + " 个目录读取失败" : "") +
-              (dirMatchStatus.truncated ? "，目录过大仅匹配前 20 页" : ""),
+              (dirMatchStatus.truncated ? "；达到遍历上限，已截断" : ""),
           })
         );
       }
@@ -2260,6 +2286,35 @@
         })
       );
     }
+
+    // 遍历子目录选项（默认关；勾选后含所有子目录下的文件）
+    const recRow = h("div", { class: "m115-dir-opt" });
+    const recInput = document.createElement("input");
+    recInput.type = "checkbox";
+    recInput.checked = !!matchRecursive;
+    recInput.disabled = !matchDirs.length;
+    recInput.style.cursor = "pointer";
+    recInput.addEventListener("change", () => {
+      matchRecursive = !!recInput.checked;
+      try {
+        chrome.storage.local.set({ [MATCH_RECURSIVE_STORE]: matchRecursive });
+      } catch (e) {
+        /* ignore */
+      }
+      dirMatchSig = "";
+      if (matchDirs.length) scheduleDirMatch(50);
+      if (activeTab === "dir") renderDirView();
+    });
+    recRow.appendChild(
+      h(
+        "label",
+        { class: "m115-hide-opt" },
+        recInput,
+        document.createTextNode(" 遍历子目录（含所有子目录下的文件；目录很大时较慢）")
+      )
+    );
+    if (!matchDirs.length) recRow.style.opacity = "0.55";
+    info.appendChild(recRow);
 
     // 三态隐藏规则（单选）：仅列表页生效；详情页只标红不隐藏
     const modeRow = h("div", { class: "m115-dir-opt" });
@@ -2716,11 +2771,20 @@
     true
   );
 
-  // 接收后台通知：115 下载完成、重命名进度等
+  // 接收后台通知：115 下载完成、重命名进度、目录遍历进度等
   chrome.runtime.onMessage.addListener((msg) => {
     if (msg && msg.type === "jobUpdate") {
       showToast(msg.text || "", msg.ok ? "success" : "error");
       sendMessage({ type: "logEvent", msg: "[通知] " + (msg.text || "") }).catch(() => {});
+      return;
+    }
+    // 目录递归遍历的实时进度（后台节流推送）
+    if (msg && msg.type === "dirProgress") {
+      dirMatchProgress = {
+        dirsVisited: Number(msg.dirsVisited) || 0,
+        entriesCount: Number(msg.entriesCount) || 0,
+      };
+      if (activeTab === "dir" && dirMatchStatus.loading) renderDirView();
     }
   });
 
