@@ -2134,6 +2134,31 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
 
+  // 内容脚本查询自身标签页 id（用于批量转存互斥锁归属）
+  if (msg.type === "getTabId") {
+    sendResponse({ ok: true, tabId: sender && sender.tab && sender.tab.id != null ? sender.tab.id : null });
+    return true;
+  }
+
+  // 内容脚本查询某标签页是否仍存在（批量转存旧锁是否可接管）
+  if (msg.type === "isTabAlive") {
+    const tabId = Number(msg.tabId);
+    if (!tabId) {
+      sendResponse({ ok: true, alive: false });
+      return true;
+    }
+    try {
+      chrome.tabs.get(tabId, (tab) => {
+        if (chrome.runtime.lastError || !tab) sendResponse({ ok: true, alive: false });
+        else sendResponse({ ok: true, alive: true });
+      });
+    } catch (e) {
+      sendResponse({ ok: true, alive: true });
+      return true;
+    }
+    return true;
+  }
+
   // 内容脚本请求短评 HTML 失败时的后台兜底（CSP/CORS 场景），如 /reviews/lastest
   if (msg.type === "fetchHtml") {
     fetchHtmlForContent(String(msg.url || ""))

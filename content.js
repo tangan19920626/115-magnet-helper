@@ -1376,6 +1376,10 @@
   /* ================= 批量转存（一键转存当前页未收录影片）状态 ================= */
   let batchRunning = false;
   let batchOnlyLtx = true; // 「只转存 LTX」选项（默认勾选；粘性保存 m115BatchOnlyLtx）
+  let myTabId = null; // 当前标签页 id（向后台查询；用于识别“同标签页刷新后的旧锁”）
+  // 本页面会话 id（每次页面加载不同；用于识别旧锁归属）
+  const BATCH_SESSION_ID =
+    "s" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
   let batchStop = false;
   let batchRateLimited = false;
   let batchState = {
@@ -3157,17 +3161,60 @@
       showToast("当前页没有未收录影片", "info");
       return;
     }
-    // 跨标签页互斥锁（40 分钟过期）
+    // 跨标签页互斥锁（带心跳与归属；心跳 60 秒未更新视为失效；同标签页刷新后的旧锁可直接接管）
+    const LOCK_TTL = 60 * 1000;
+    const writeLock = () => {
+      try {
+        chrome.storage.local.set({
+          m115BatchRunning: {
+            at: Date.now(),
+            session: BATCH_SESSION_ID,
+            tabId: myTabId == null ? null : myTabId,
+          },
+        });
+      } catch (e) {
+        /* ignore */
+      }
+    };
+    let lockBlocked = false;
     try {
+      // 查询当前标签页 id（后台提供；用于识别同标签页刷新后的旧锁）
+      if (myTabId == null) {
+        try {
+          const t = await sendMessage({ type: "getTabId" });
+          if (t && t.tabId != null) myTabId = t.tabId;
+        } catch (e) {
+          /* ignore */
+        }
+      }
       const st = await chrome.storage.local.get("m115BatchRunning");
       const lock = st && st.m115BatchRunning;
-      if (lock && Date.now() - (lock.at || 0) < 40 * 60 * 1000) {
-        showToast("已有批量转存在运行中（其它标签页），请稍后再试", "error");
-        return;
+      if (lock) {
+        const fresh = Date.now() - (lock.at || 0) < LOCK_TTL;
+        const sameSession = lock.session === BATCH_SESSION_ID;
+        const sameTab =
+          myTabId != null && lock.tabId != null && String(lock.tabId) === String(myTabId);
+        if (fresh && !sameSession && !sameTab) {
+          // 确认持有锁的标签页是否还活着（标签页已关闭 → 旧锁失效，可接管）
+          let alive = true;
+          if (lock.tabId != null) {
+            try {
+              const r = await sendMessage({ type: "isTabAlive", tabId: lock.tabId });
+              if (r && r.ok) alive = !!r.alive;
+            } catch (e) {
+              alive = true; // 无法确认时保守认为仍在运行
+            }
+          }
+          if (alive) lockBlocked = true;
+        }
       }
-      await chrome.storage.local.set({ m115BatchRunning: { at: Date.now() } });
+      if (!lockBlocked) writeLock();
     } catch (e) {
       /* ignore */
+    }
+    if (lockBlocked) {
+      showToast("已有批量转存在运行中（其它标签页），请稍后再试", "error");
+      return;
     }
     if (
       !window.confirm(
@@ -3211,53 +3258,61 @@
         (batchOnlyLtx ? "是" : "否") + "）",
     }).catch(() => {});
     const startedAt = Date.now();
-    for (let i = 0; i < movies.length; i++) {
-      if (batchStop) {
-        batchState.abortReason = "用户停止";
-        break;
+    // 心跳：运行中每 15 秒刷新锁时间戳（页面异常关闭/刷新后最多 60 秒锁失效，可被接管）
+    const heartbeatTimer = setInterval(writeLock, 15000);
+    let summary = "";
+    try {
+      for (let i = 0; i < movies.length; i++) {
+        if (batchStop) {
+          batchState.abortReason = "用户停止";
+          break;
+        }
+        let r = null;
+        try {
+          r = await processBatchMovie(movies[i], i, movies.length);
+        } catch (e) {
+          r = { ok: false, reason: "异常：" + (e && e.message ? e.message : e) };
+        }
+        batchState.done++;
+        if (r && r.ok) batchState.success++;
+        else {
+          batchState.fail++;
+          if (r && r.skip) batchState.skip++;
+        }
+        if (r && r.abort) {
+          batchState.abortReason = "被网站限流中止（" + (r.reason || "") + "）";
+          await sendMessage({
+            type: "logEvent",
+            msg:
+              "批量转存中止：" + batchState.abortReason + "（已处理 " + batchState.done + "/" +
+              movies.length + "）",
+          }).catch(() => {});
+          break;
+        }
+        if (r && r.stopped) {
+          batchState.abortReason = "用户停止";
+          break;
+        }
+        if (activeTab === "dir") renderDirView();
       }
-      let r = null;
+      const seconds = Math.round((Date.now() - startedAt) / 1000);
+      summary =
+        "批量转存结束：共 " + movies.length + " 部，成功 " + batchState.success + "，失败 " +
+        batchState.fail + (batchState.skip ? "（其中无 LTX/跳过 " + batchState.skip + "）" : "") +
+        "，耗时 " + seconds + " 秒" + (batchState.abortReason ? "；" + batchState.abortReason : "");
+      await sendMessage({ type: "logEvent", msg: summary }).catch(() => {});
+    } finally {
+      // 无论正常结束、停止还是异常，都清心跳并释放锁（避免残留锁卡住下次启动）
+      clearInterval(heartbeatTimer);
+      batchRunning = false;
+      batchState.running = false;
       try {
-        r = await processBatchMovie(movies[i], i, movies.length);
+        await chrome.storage.local.remove("m115BatchRunning");
       } catch (e) {
-        r = { ok: false, reason: "异常：" + (e && e.message ? e.message : e) };
-      }
-      batchState.done++;
-      if (r && r.ok) batchState.success++;
-      else {
-        batchState.fail++;
-        if (r && r.skip) batchState.skip++;
-      }
-      if (r && r.abort) {
-        batchState.abortReason = "被网站限流中止（" + (r.reason || "") + "）";
-        await sendMessage({
-          type: "logEvent",
-          msg:
-            "批量转存中止：" + batchState.abortReason + "（已处理 " + batchState.done + "/" +
-            movies.length + "）",
-        }).catch(() => {});
-        break;
-      }
-      if (r && r.stopped) {
-        batchState.abortReason = "用户停止";
-        break;
+        /* ignore */
       }
       if (activeTab === "dir") renderDirView();
     }
-    const seconds = Math.round((Date.now() - startedAt) / 1000);
-    const summary =
-      "批量转存结束：共 " + movies.length + " 部，成功 " + batchState.success + "，失败 " +
-      batchState.fail + (batchState.skip ? "（其中无 LTX/跳过 " + batchState.skip + "）" : "") +
-      "，耗时 " + seconds + " 秒" + (batchState.abortReason ? "；" + batchState.abortReason : "");
-    await sendMessage({ type: "logEvent", msg: summary }).catch(() => {});
-    batchRunning = false;
-    batchState.running = false;
-    try {
-      await chrome.storage.local.remove("m115BatchRunning");
-    } catch (e) {
-      /* ignore */
-    }
-    if (activeTab === "dir") renderDirView();
     showToast(summary, batchState.success > 0 ? "success" : "info");
     // 完成后自动刷新目录并重新匹配（用户确认）
     try {
@@ -3837,6 +3892,19 @@
     chrome.storage.local.get("m115BatchOnlyLtx", (o) => {
       batchOnlyLtx = o && o.m115BatchOnlyLtx === false ? false : true;
       if (activeTab === "dir") renderDirView();
+    });
+  } catch (e) {
+    /* ignore */
+  }
+
+  // 批量转存进行中刷新/关闭页面 → 尽量释放自己的互斥锁（避免下次启动被旧锁挡住）
+  try {
+    window.addEventListener("pagehide", () => {
+      try {
+        if (batchRunning) chrome.storage.local.remove("m115BatchRunning");
+      } catch (e) {
+        /* ignore */
+      }
     });
   } catch (e) {
     /* ignore */
