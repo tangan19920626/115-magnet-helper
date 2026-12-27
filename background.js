@@ -984,7 +984,7 @@ async function renameFileById(yunDirCid, fileId, pageTitle, magnetName, tabId) {
     const msg = "未获取到任务的 delete_file_id，无法定位下载文件";
     await appendLog("error", msg);
     notifyTab(tabId, { type: "jobUpdate", ok: false, text: msg });
-    return;
+    return { ok: false, error: msg, stage: "locate" };
   }
   let items = [];
   try {
@@ -993,14 +993,14 @@ async function renameFileById(yunDirCid, fileId, pageTitle, magnetName, tabId) {
     const msg = "列出云下载目录失败：" + (e && e.message ? e.message : e);
     await appendLog("error", msg);
     notifyTab(tabId, { type: "jobUpdate", ok: false, text: msg });
-    return;
+    return { ok: false, error: msg, stage: "list" };
   }
   const target = items.find((it) => it.fid === String(fileId));
   if (!target) {
     const msg = "未在云下载目录中找到 delete_file_id=" + fileId + " 对应的文件/目录";
     await appendLog("error", msg);
     notifyTab(tabId, { type: "jobUpdate", ok: false, text: msg });
-    return;
+    return { ok: false, error: msg, stage: "locate" };
   }
   if (target.isDir) {
     // 目录：进入并重命名其中最大的文件 → 移动到云下载目录 → 删除该已空目录
@@ -1010,31 +1010,32 @@ async function renameFileById(yunDirCid, fileId, pageTitle, magnetName, tabId) {
     );
     notifyTab(tabId, { type: "jobUpdate", ok: true, text: "115下载完成，进入目录：「" + target.n + "」" });
     const r = await renameLargestFileInDir(target.fid, pageTitle, magnetName, tabId, "");
-    if (r && r.ok && r.fid) {
-      // 1) 重命名成功后，把该文件移动到云下载目录（用户规范第 1 点）
-      const mv = await moveFiles(yunDirCid, [r.fid]);
-      await appendLog(
-        mv.ok ? "ok" : "error",
-        "移动重命名后的文件到云下载目录：" + (mv.ok ? "成功" : "失败：" + mv.error_msg)
-      );
-      notifyTab(tabId, { type: "jobUpdate", ok: mv.ok, text: mv.ok ? "文件已移动到云下载目录" : "文件移动失败：" + mv.error_msg });
-      // 2) 文件已移出 → 删除该下载目录（pid=父目录id，fid[0]=该目录id）
-      if (mv.ok) {
-        const parentPid = target.pid || yunDirCid;
-        const del = await deleteFiles(parentPid, [target.fid]);
-        await appendLog(
-          del.ok ? "ok" : "error",
-          "删除已空的下载目录「" + target.n + "」（pid=" + parentPid + "，fid=" + target.fid + "）：" +
-            (del.ok ? "成功" : "失败：" + del.error_msg)
-        );
-        notifyTab(tabId, {
-          type: "jobUpdate",
-          ok: del.ok,
-          text: del.ok ? "已删除空的下载目录：" + target.n : "删除下载目录失败：" + del.error_msg,
-        });
-      }
+    if (!(r && r.ok && r.fid)) {
+      return { ok: false, error: (r && r.error_msg) || "重命名目录内最大文件失败", stage: "rename" };
     }
-    return;
+    // 1) 重命名成功后，把该文件移动到云下载目录（用户规范第 1 点）
+    const mv = await moveFiles(yunDirCid, [r.fid]);
+    await appendLog(
+      mv.ok ? "ok" : "error",
+      "移动重命名后的文件到云下载目录：" + (mv.ok ? "成功" : "失败：" + mv.error_msg)
+    );
+    notifyTab(tabId, { type: "jobUpdate", ok: mv.ok, text: mv.ok ? "文件已移动到云下载目录" : "文件移动失败：" + mv.error_msg });
+    if (!mv.ok) return { ok: false, error: "移动文件失败：" + mv.error_msg, stage: "move" };
+    // 2) 文件已移出 → 删除该下载目录（pid=父目录id，fid[0]=该目录id）
+    const parentPid = target.pid || yunDirCid;
+    const del = await deleteFiles(parentPid, [target.fid]);
+    await appendLog(
+      del.ok ? "ok" : "error",
+      "删除已空的下载目录「" + target.n + "」（pid=" + parentPid + "，fid=" + target.fid + "）：" +
+        (del.ok ? "成功" : "失败：" + del.error_msg)
+    );
+    notifyTab(tabId, {
+      type: "jobUpdate",
+      ok: del.ok,
+      text: del.ok ? "已删除空的下载目录：" + target.n : "删除下载目录失败：" + del.error_msg,
+    });
+    if (!del.ok) return { ok: false, error: "删除下载目录失败：" + del.error_msg, stage: "delete-dir" };
+    return { ok: true, stage: "done", name: pageTitle || magnetName || "" };
   }
   // 文件：直接重命名（已在云下载目录，无需移动）
   const newName = withOriginalExtension(sanitizeFileName(pageTitle || magnetName || "未命名"), target.n);
@@ -1047,10 +1048,11 @@ async function renameFileById(yunDirCid, fileId, pageTitle, magnetName, tabId) {
   if (res.ok) {
     await appendLog("ok", "重命名成功：" + target.n + " → " + newName);
     notifyTab(tabId, { type: "jobUpdate", ok: true, text: "已将下载文件重命名为：" + newName });
-  } else {
-    await appendLog("error", "重命名失败：" + res.error_msg);
-    notifyTab(tabId, { type: "jobUpdate", ok: false, text: "重命名失败：" + res.error_msg });
+    return { ok: true, stage: "done", name: newName };
   }
+  await appendLog("error", "重命名失败：" + res.error_msg);
+  notifyTab(tabId, { type: "jobUpdate", ok: false, text: "重命名失败：" + res.error_msg });
+  return { ok: false, error: "重命名失败：" + res.error_msg, stage: "rename" };
 }
 
 /**
@@ -1063,14 +1065,15 @@ async function watchTaskAndRename({ tabId, yunDirCid, magnetUrl, magnetName, pag
   if (!r.ok) {
     await appendLog("error", r.error);
     notifyTab(tabId, { type: "jobUpdate", ok: false, text: r.error });
-    return;
+    return { ok: false, error: r.error, stage: "poll" };
   }
   await appendLog(
     "ok",
     "115下载完成：delete_file_id=" + r.fileId + "，任务名=" + (r.name || taskName || "（未知）")
   );
   notifyTab(tabId, { type: "jobUpdate", ok: true, text: "115 下载完成，正在重命名文件…" });
-  await renameFileById(yunDirCid, r.fileId, pageTitle, magnetName, tabId);
+  const renameRes = await renameFileById(yunDirCid, r.fileId, pageTitle, magnetName, tabId);
+  return renameRes || { ok: false, error: "重命名阶段无结果", stage: "rename" };
 }
 
 /** 提取标题最前面的字母-数字（番号，如 "MIAB-481"） */
@@ -1655,9 +1658,11 @@ async function handleTransferMagnet(msg, sender) {
   }
 
   // 3) 转存成功后：用 task_lists 轮询任务状态（stat=12→11）→ 按 delete_file_id 定位并重命名
-  if (res.ok) {
+  const addOk = !!res.ok;
+  let watchResult = null;
+  if (addOk) {
     notifyTab(tabId, { type: "jobUpdate", ok: true, text: "转存成功，正在等待115下载完成（30秒内）…" });
-    watchTaskAndRename({
+    const watchArgs = {
       tabId,
       yunDirCid,
       magnetUrl,
@@ -1665,10 +1670,34 @@ async function handleTransferMagnet(msg, sender) {
       pageTitle,
       infohash: taskInfo.infohash,
       taskName: taskInfo.name,
-    }); // 异步，不阻塞响应
+    };
+    if (msg.waitComplete) {
+      // 批量转存：等待全链路（下载完成 → 重命名 → 移动 → 删除旧目录）后返回结果
+      watchResult = await watchTaskAndRename(watchArgs);
+    } else {
+      watchTaskAndRename(watchArgs); // 异步，不阻塞响应
+    }
   }
 
-  return { ...res, imageDownload: imageRes, imageUpload, imageRename };
+  const waitComplete = !!msg.waitComplete;
+  const finalOk = addOk && (waitComplete ? !!(watchResult && watchResult.ok) : true);
+  const finalError = finalOk
+    ? ""
+    : addOk
+      ? (watchResult && watchResult.error) || "下载/重命名处理失败"
+      : res.error_msg || "转存失败";
+  return {
+    ...res,
+    ok: finalOk,
+    addOk,
+    stage: addOk ? (waitComplete ? "watch" : "added") : "add",
+    error_msg: finalError,
+    imageDownload: imageRes,
+    imageUpload,
+    imageRename,
+    watchResult,
+    waitComplete,
+  };
 }
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {

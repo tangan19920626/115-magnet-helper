@@ -241,6 +241,8 @@
         } else if (child.nodeType === 1) {
           const tag = child.tagName;
           if (tag === "SCRIPT" || tag === "STYLE" || tag === "NOSCRIPT") continue;
+          // 忽略本插件插入的「【已存在】」标记，避免污染标题（尤其 javbus 详情页 h3 标题）
+          if (child.classList && child.classList.contains("m115-dirmark")) continue;
           if (!isVisibleEl(child)) continue;
           walk(child);
         }
@@ -710,14 +712,14 @@
     }
   }
 
-  /** 从短评 HTML 中解析所有磁力链接（翻页最多 MAX_REVIEW_PAGES 页） */
-  async function fetchReviewItems(baseUrl) {
+  /** 从短评 HTML 中解析所有磁力链接（翻页最多 MAX_REVIEW_PAGES 页）；fetcher 可自定义抓取（批量用） */
+  async function fetchReviewItems(baseUrl, fetcher) {
     const seen = new Set();
     const items = [];
     let url = baseUrl;
     let ok = false;
     for (let page = 0; page < MAX_REVIEW_PAGES && url; page++) {
-      const html = await fetchHtmlMaybe(url);
+      const html = fetcher ? await fetcher(url) : await fetchHtmlMaybe(url);
       if (!html) break;
       ok = true;
       let doc = null;
@@ -1332,6 +1334,24 @@
   let dirMatchMatched = new Set(); // 上次命中的番号（大写，所有目录并集）
   let dirMatchBusy = false;
   let dirMatchTimer = null;
+  let lastHideDispatchKey = ""; // javbus 瀑布流重排去抖（仅隐藏状态变化时触发 resize）
+
+  /* ================= 批量转存（一键转存当前页未收录影片）状态 ================= */
+  let batchRunning = false;
+  let batchStop = false;
+  let batchRateLimited = false;
+  let batchState = {
+    running: false,
+    total: 0,
+    done: 0,
+    success: 0,
+    fail: 0,
+    skip: 0,
+    current: "",
+    stage: "",
+    startedAt: 0,
+    abortReason: "",
+  };
   let dirMatchStatus = {
     loading: false,
     error: "",
@@ -1668,19 +1688,93 @@
 
   /* ================= 「目录匹配」标签页：选择 115 目录 + 页面番号标记 ================= */
 
-  /** 收集当前 javdb 页面的番号（列表页/详情页的 .sav-id；优先 data-av） */
+  /** 目录匹配支持的站点：javdb / javbus（含数字镜像域名） */
+  function isDirMatchHost() {
+    return isJavdbHost(location.hostname) || isJavbusHost(location.hostname);
+  }
+
+  /** javbus 卡片番号：a.movie-box 内第一个 <date>（番号）；回退从 href 解析 */
+  function javbusCardCode(a) {
+    if (!a) return "";
+    const dateEl = a.querySelector("date");
+    if (dateEl) {
+      const t = (dateEl.textContent || "").trim().split(/\s+/)[0] || "";
+      if (t) return t.toUpperCase();
+    }
+    const href = a.getAttribute("href") || "";
+    const m = href.match(/\/([A-Za-z0-9]+-\d+)\/?$/);
+    return m ? m[1].toUpperCase() : "";
+  }
+
+  /**
+   * 收集当前页面的番号元素（用于「【已存在】」标记）：
+   *  - javdb：`.sav-id`（优先 data-av）
+   *  - javbus 列表：a.movie-box 内第一个 <date>（回退 href 解析，标记插在 .photo-info 前）
+   *  - javbus 详情：h3 内的 `.sav-id`
+   */
   function collectPageSavCodes() {
     const out = [];
     const seen = new Set();
-    for (const el of document.querySelectorAll(".sav-id")) {
-      const raw = (el.getAttribute("data-av") || el.textContent || "").trim();
-      if (!raw) continue;
-      const code = raw.split(/\s+/)[0];
-      if (!code) continue;
+    const push = (el, raw) => {
+      if (!el) return;
+      const code = String(raw || "").trim().split(/\s+/)[0];
+      if (!code) return;
       const key = code.toUpperCase();
-      if (seen.has(key)) continue;
+      if (seen.has(key)) return;
       seen.add(key);
       out.push({ el, code });
+    };
+    if (isJavdbHost(location.hostname)) {
+      for (const el of document.querySelectorAll(".sav-id")) {
+        push(el, el.getAttribute("data-av") || el.textContent || "");
+      }
+      return out;
+    }
+    if (isJavbusHost(location.hostname)) {
+      // 列表卡片：a.movie-box（通用：不依赖 #waterfall 结构）
+      for (const a of document.querySelectorAll("a.movie-box")) {
+        const code = javbusCardCode(a);
+        if (!code) continue;
+        const dateEl = a.querySelector("date");
+        const el = dateEl || a.querySelector(".photo-info") || a;
+        push(el, code);
+      }
+      // 详情页：h3 内的 .sav-id
+      for (const el of document.querySelectorAll(".sav-id")) {
+        push(el, el.getAttribute("data-av") || el.textContent || "");
+      }
+      return out;
+    }
+    return out;
+  }
+
+  /**
+   * 收集当前页的影片卡片及番号（用于隐藏规则）：
+   *  - javdb：`.movie-list .item` + 内部 `.sav-id`
+   *  - javbus：a.movie-box 的最近 `.item` 祖先（无则用 a.movie-box 自身）
+   */
+  function collectPageCards() {
+    const out = [];
+    if (isJavdbHost(location.hostname)) {
+      for (const card of document.querySelectorAll(".movie-list .item")) {
+        const sav = card.querySelector(".sav-id");
+        if (!sav) continue;
+        const raw = (sav.getAttribute("data-av") || sav.textContent || "").trim();
+        const code = (raw.split(/\s+/)[0] || "").toUpperCase();
+        if (code) out.push({ card, code });
+      }
+      return out;
+    }
+    if (isJavbusHost(location.hostname)) {
+      const seen = new Set();
+      for (const a of document.querySelectorAll("a.movie-box")) {
+        const card = a.closest("#waterfall .item") || a.closest(".item") || a;
+        if (!card || seen.has(card)) continue;
+        seen.add(card);
+        const code = javbusCardCode(a);
+        if (code) out.push({ card, code });
+      }
+      return out;
     }
     return out;
   }
@@ -1709,9 +1803,15 @@
     for (const n of document.querySelectorAll("." + DIR_MARK_CLASS)) n.remove();
   }
 
-  /** 是否影片详情页（详情页只标红，不隐藏影片） */
+  /** 是否影片详情页（详情页只标红，不隐藏影片）：javdb=/v/<id>；javbus=/<番号> */
   function isMovieDetailPage() {
-    return /^\/v\/[^/]+/.test(location.pathname);
+    if (isJavdbHost(location.hostname)) return /^\/v\/[^/]+/.test(location.pathname);
+    if (isJavbusHost(location.hostname)) {
+      if (/^\/[A-Za-z0-9]+-\d+\/?$/.test(location.pathname)) return true;
+      // 通用兜底：javbus 详情页有大图 a.bigImage，且当前不是瀑布流列表页
+      return !document.querySelector("#waterfall a.movie-box") && !!document.querySelector("a.bigImage");
+    }
+    return false;
   }
 
   /** 注入页面级样式（隐藏影片卡片用；只注入一次） */
@@ -1758,9 +1858,9 @@
 
   /** 根据三态隐藏规则（none / hide / only）隐藏或恢复当前列表页影片卡片 */
   function applyHideRule() {
-    if (!isJavdbHost(location.hostname)) return;
+    if (!isDirMatchHost()) return;
     const detailPage = isMovieDetailPage();
-    const cards = detailPage ? [] : Array.from(document.querySelectorAll(".movie-list .item"));
+    const cards = detailPage ? [] : collectPageCards();
     const hasDirs = matchDirs.length > 0;
     const ok = !!(dirMatchStatus && dirMatchStatus.ok === true);
     const dirs = (dirMatchStatus && dirMatchStatus.dirs) || [];
@@ -1770,19 +1870,11 @@
     const mode = !hasDirs || !ok || allFailed || hideMode === "none" ? "none" : hideMode;
     if (mode !== "none" && cards.length) ensureHideStyle();
     let hiddenCount = 0;
-    for (const card of cards) {
+    for (const { card, code } of cards) {
       let shouldHide = false;
-      if (mode !== "none") {
-        const sav = card.querySelector(".sav-id");
-        let code = "";
-        if (sav) {
-          const raw = (sav.getAttribute("data-av") || sav.textContent || "").trim();
-          code = (raw.split(/\s+/)[0] || "").toUpperCase();
-        }
-        if (code) {
-          if (mode === "hide") shouldHide = dirMatchMatched.has(code);
-          else if (mode === "only") shouldHide = !dirMatchMatched.has(code);
-        }
+      if (mode !== "none" && code) {
+        if (mode === "hide") shouldHide = dirMatchMatched.has(code);
+        else if (mode === "only") shouldHide = !dirMatchMatched.has(code);
         // 没有番号的卡片：保持显示（用户规范）
       }
       if (shouldHide) {
@@ -1798,12 +1890,24 @@
       hiddenCount = 0;
     }
     updateHideHint(hiddenCount, mode);
+    // javbus 列表是瀑布流布局：隐藏/恢复后触发重排（仅状态变化时触发一次，避免抖动）
+    const dispatchKey = mode + "|" + hiddenCount + "|" + (detailPage ? "d" : "l") + "|" + (cards.length > 0 ? "c" : "n");
+    if (isJavbusHost(location.hostname) && dispatchKey !== lastHideDispatchKey) {
+      lastHideDispatchKey = dispatchKey;
+      setTimeout(() => {
+        try {
+          window.dispatchEvent(new Event("resize"));
+        } catch (e) {
+          /* ignore */
+        }
+      }, 80);
+    }
   }
 
   /** 执行目录匹配：把当前页番号发给后台，与所有已选目录的并集比对，并在页面上打标记 */
   async function runDirMatch(opts) {
     opts = opts || {};
-    if (!isJavdbHost(location.hostname)) return;
+    if (!isDirMatchHost()) return;
     const cids = matchDirs.map((d) => String(d.cid)).filter(Boolean);
     if (!cids.length) {
       clearDirMarks();
@@ -1905,7 +2009,7 @@
 
   /** 防抖调度目录匹配 */
   function scheduleDirMatch(delay) {
-    if (!isJavdbHost(location.hostname)) return;
+    if (!isDirMatchHost()) return;
     clearTimeout(dirMatchTimer);
     dirMatchTimer = setTimeout(() => runDirMatch(), delay || 350);
   }
@@ -2282,7 +2386,7 @@
     } else {
       info.appendChild(
         h("div", {
-          text: "未选择 115 目录。选择后，当前 javdb 页面上已存在于所选目录的番号前会标上红色「【已存在】」。",
+          text: "未选择 115 目录。选择后，当前页面（javdb/javbus）上已存在于所选目录的番号前会标上红色「【已存在】」。",
         })
       );
     }
@@ -2354,6 +2458,38 @@
         })
       );
     }
+
+    // 一键转存当前页未收录影片（仅 javdb 列表页；全链路等待，按最新 LTX 依次尝试）
+    if (isJavdbHost(location.hostname) && !isMovieDetailPage() && matchDirs.length && dirMatchStatus.ok) {
+      const pending = getBatchPendingMovies();
+      const batchBox = h("div", { class: "m115-dir-opt m115-batchbox" });
+      if (batchRunning) {
+        batchBox.appendChild(
+          h("span", {
+            class: "m115-batch-status",
+            text:
+              "批量转存中 " + batchState.done + "/" + batchState.total +
+              "（成功 " + batchState.success + "，失败 " + batchState.fail + "）" +
+              (batchState.current ? " · 当前 " + batchState.current : "") +
+              (batchState.stage ? " · " + batchState.stage : ""),
+          })
+        );
+        const stopBtn = h("button", { class: "m115-dir-btn danger", text: "停止" });
+        stopBtn.addEventListener("click", () => {
+          batchStop = true;
+          showToast("将在当前影片处理完后停止", "info");
+        });
+        batchBox.appendChild(stopBtn);
+      } else {
+        batchBox.appendChild(h("span", { text: "当前页未收录影片：" + pending.length + " 部" }));
+        const startBtn = h("button", { class: "m115-dir-btn primary", text: "一键转存未收录影片" });
+        startBtn.disabled = !pending.length;
+        startBtn.title = pending.length ? "按最新 LTX 依次尝试转存（每部等待完整链路）" : "当前页没有未收录影片";
+        startBtn.addEventListener("click", () => startBatchTransfer());
+        batchBox.appendChild(startBtn);
+      }
+      info.appendChild(batchBox);
+    }
     body.appendChild(info);
 
     const bar = h("div", { class: "m115-dir-bar" });
@@ -2372,6 +2508,468 @@
       bar.appendChild(clearBtn);
     }
     body.appendChild(bar);
+  }
+
+  /* ================= 一键转存当前页未收录影片（javdb，全链路等待） ================= */
+
+  const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
+  /** javdb 请求间隔：2~3 秒随机（避免被站点限流） */
+  const politeDelay = () => sleepMs(2000 + Math.floor(Math.random() * 1000));
+
+  /** 当前页「未收录」（番号不在目录匹配集合中）的影片列表 */
+  function getBatchPendingMovies() {
+    if (!isJavdbHost(location.hostname)) return [];
+    if (isMovieDetailPage()) return [];
+    if (!matchDirs.length || !dirMatchStatus.ok) return [];
+    const out = [];
+    const seen = new Set();
+    for (const { card, code } of collectPageCards()) {
+      if (!code) continue;
+      if (dirMatchMatched.has(code)) continue;
+      if (seen.has(code)) continue;
+      const a = card.querySelector("a.box") || card.querySelector("a[href]");
+      if (!a) continue;
+      const href = a.getAttribute("href") || "";
+      if (!href || href.indexOf("/v/") < 0) continue;
+      seen.add(code);
+      out.push({ code, href, title: (a.getAttribute("title") || "").trim() });
+    }
+    return out;
+  }
+
+  /** 批量用的 javdb 请求：检测 429/403/503 与拦截页，冷却后重试一次 */
+  async function batchFetchHtml(url) {
+    let lastErr = "";
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      try {
+        const resp = await fetch(url, { credentials: "include" });
+        if (resp.status === 429 || resp.status === 403 || resp.status === 503) {
+          lastErr = "HTTP " + resp.status;
+          if (attempt < 2) {
+            batchState.stage = "被限流，冷却 30 秒后重试…";
+            if (activeTab === "dir") renderDirView();
+            await sleepMs(30000 + Math.floor(Math.random() * 15000));
+            continue;
+          }
+          batchRateLimited = true;
+          return { ok: false, error: lastErr, rateLimited: true };
+        }
+        if (!resp.ok) return { ok: false, error: "HTTP " + resp.status };
+        const html = await resp.text();
+        if (
+          /just a moment|cf-browser-verification|challenge-platform|Attention Required|Too Many Requests/i.test(
+            html.slice(0, 5000)
+          )
+        ) {
+          lastErr = "疑似被站点拦截";
+          if (attempt < 2) {
+            batchState.stage = "疑似被拦截，冷却 30 秒后重试…";
+            if (activeTab === "dir") renderDirView();
+            await sleepMs(30000 + Math.floor(Math.random() * 15000));
+            continue;
+          }
+          batchRateLimited = true;
+          return { ok: false, error: lastErr, rateLimited: true };
+        }
+        return { ok: true, html };
+      } catch (e) {
+        lastErr = e && e.message ? e.message : String(e);
+        if (attempt < 2) {
+          await sleepMs(1500);
+          continue;
+        }
+        return { ok: false, error: lastErr };
+      }
+    }
+    return { ok: false, error: lastErr || "请求失败" };
+  }
+
+  /** 批量时短评页的抓取器（带限流处理，每页前做间隔） */
+  async function batchReviewFetcher(url) {
+    await politeDelay();
+    const r = await batchFetchHtml(url);
+    return r.ok ? r.html : "";
+  }
+
+  /**
+   * 无布局版番号提取（原始 HTML 里可能没有 JS 注入的 .sav-id）：
+   * 优先 .sav-id（data-av/文本）；否则找容器内直接子元素文本形如「字母-数字」
+   * （与页面版 codeFromContainer 的兜底一致，跳过 current-title/origin-title）；再否则容器文本开头。
+   */
+  function parsedScopeCode(scope) {
+    if (!scope) return "";
+    try {
+      const sav = scope.querySelector(".sav-id");
+      if (sav) {
+        const raw = String(sav.getAttribute("data-av") || sav.textContent || "").trim();
+        const m = raw.match(/^[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*/);
+        if (m) return m[0];
+      }
+      for (const child of scope.children || []) {
+        if (
+          child.classList &&
+          (child.classList.contains("current-title") || child.classList.contains("origin-title"))
+        ) {
+          continue;
+        }
+        const t = String(child.textContent || "").trim();
+        const m = t.match(/^([A-Za-z]+-\d+)\b/);
+        if (m) return m[1];
+      }
+      const self = String(scope.textContent || "").trim();
+      const m2 = self.match(/^([A-Za-z]+-\d+)\b/);
+      if (m2) return m2[1];
+    } catch (e) {
+      /* ignore */
+    }
+    return "";
+  }
+
+  /**
+   * 从详情页 HTML（DOMParser 文档，无布局）提取 javdb 标题（规则与页面解析一致）：
+   * 同容器内 .origin-title（原標題，隐藏但优先）→ 否则 .current-title；前缀番号（含无 sav-id 兜底）；
+   * 末尾括号/生写真清理。
+   */
+  function extractTitleFromParsedDoc(doc) {
+    try {
+      const clean = (s) => String(s || "").replace(/\s+/g, " ").trim();
+      const cur = doc.querySelector(".current-title");
+      let title = "";
+      let code = "";
+      if (cur) {
+        const scope = cur.closest("h1,h2,h3,h4,h5,h6") || cur.parentElement || doc;
+        const origin = scope.querySelector(".origin-title");
+        title = (origin && clean(origin.textContent)) || clean(cur.textContent);
+        code = parsedScopeCode(scope);
+      }
+      if (!title) {
+        const h2 = doc.querySelector("h2.title, h1.title, h1, h2");
+        if (h2) {
+          title = clean(h2.textContent);
+          code = code || parsedScopeCode(h2);
+        }
+      }
+      if (code && title.indexOf(code) !== 0) title = code + " " + title;
+      return stripTrailingBrackets(title);
+    } catch (e) {
+      return "";
+    }
+  }
+
+  /** 从详情页 HTML 提取封面图地址（javdb：div.video-meta-panel img；回退 og:image） */
+  function extractImageFromParsedDoc(doc) {
+    try {
+      let src = "";
+      const panel = doc.querySelector("div.video-meta-panel");
+      const img = panel ? panel.querySelector("img") : null;
+      if (img) {
+        src = img.getAttribute("src") || img.getAttribute("data-src") || img.getAttribute("data-original") || "";
+      }
+      if (!src) {
+        const meta = doc.querySelector('meta[property="og:image"], meta[name="twitter:image"]');
+        if (meta) src = meta.getAttribute("content") || "";
+      }
+      src = String(src || "").trim();
+      if (src.indexOf("//") === 0) src = "https:" + src;
+      if (src.indexOf("/") === 0) src = location.origin + src;
+      return src;
+    } catch (e) {
+      return "";
+    }
+  }
+
+  /** 收集一部影片的全部磁力（详情页 + 短评各页），按哈希合并去重（优先名称含 LTX 的版本） */
+  async function collectBatchCandidates(detailDoc, movie) {
+    const merged = new Map();
+    const addItem = (it) => {
+      if (!it || !it.url) return;
+      const key = keyOf(it.url);
+      const prev = merged.get(key);
+      if (!prev) {
+        merged.set(key, it);
+        return;
+      }
+      if (!LTX_NAME_RE.test(String(prev.name || "")) && LTX_NAME_RE.test(String(it.name || ""))) {
+        merged.set(key, it);
+      }
+    };
+    for (const { href, el } of collectLinksFromDoc(detailDoc)) {
+      const h = String(href || "").trim();
+      if (!h) continue;
+      addItem(buildItem(h, el));
+    }
+    let detailPath = "";
+    try {
+      detailPath = new URL(movie.href, location.origin).pathname.replace(/\/+$/, "");
+    } catch (e) {
+      detailPath = "";
+    }
+    if (detailPath) {
+      const reviewUrl = location.origin + detailPath + "/reviews/lastest";
+      const r = await fetchReviewItems(reviewUrl, batchReviewFetcher);
+      for (const it of r.items || []) addItem(it);
+    }
+    return Array.from(merged.values());
+  }
+
+  /** 批量转存一条磁力：带 waitComplete → 后台等待全链路（下载完成→重命名→移动→删旧目录） */
+  async function transferBatchMagnet(ltxItem, title, imageUrl, detailUrl) {
+    let imageBytes = null;
+    if (imageUrl) {
+      try {
+        const r = await fetch(imageUrl, { credentials: "include" });
+        if (r.ok) {
+          const ct = r.headers.get("content-type") || "";
+          if (!ct || /^image\//i.test(ct)) imageBytes = await r.arrayBuffer();
+        }
+      } catch (e) {
+        imageBytes = null;
+      }
+    }
+    try {
+      const res = await sendMessage({
+        type: "transferMagnet",
+        url: ltxItem.url,
+        magnetName: ltxItem.name,
+        pageTitle: title,
+        imageUrl,
+        imageName: imageUrl ? getImageOriginalName(imageUrl) : "",
+        referer: detailUrl,
+        imageBytes,
+        waitComplete: true,
+      });
+      return res || null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  /** 处理一部影片：取详情 → 解析标题/封面 → 收集磁力（含评论）→ 按最新 LTX 依次转存 */
+  async function processBatchMovie(movie, idx, total) {
+    const tag = "[" + (idx + 1) + "/" + total + "] " + movie.code;
+    let detailUrl = "";
+    try {
+      detailUrl = new URL(movie.href, location.origin).href;
+    } catch (e) {
+      return { ok: false, reason: "详情页地址非法" };
+    }
+    batchRateLimited = false;
+    batchState.current = movie.code;
+    batchState.stage = "获取详情页";
+    if (activeTab === "dir") renderDirView();
+    await politeDelay();
+    const d = await batchFetchHtml(detailUrl);
+    if (!d.ok) {
+      await sendMessage({
+        type: "logEvent",
+        msg: "批量转存 " + tag + "：详情页获取失败（" + d.error + "）",
+      }).catch(() => {});
+      return { ok: false, reason: "详情页获取失败：" + d.error, abort: !!d.rateLimited };
+    }
+    let doc = null;
+    try {
+      doc = new DOMParser().parseFromString(d.html, "text/html");
+    } catch (e) {
+      doc = null;
+    }
+    if (!doc) {
+      await sendMessage({ type: "logEvent", msg: "批量转存 " + tag + "：详情页解析失败" }).catch(() => {});
+      return { ok: false, reason: "详情页解析失败" };
+    }
+    let title = extractTitleFromParsedDoc(doc) || movie.title || movie.code || "";
+    // 用列表卡片上的番号（目录匹配的权威番号）兜底补前缀：原始 HTML 里可能没有 .sav-id
+    const mCode = String(movie.code || "").toUpperCase();
+    if (mCode && title.toUpperCase().indexOf(mCode) !== 0) {
+      title = movie.code + " " + title;
+    }
+    const imageUrl = extractImageFromParsedDoc(doc);
+    batchState.stage = "解析磁力与评论";
+    if (activeTab === "dir") renderDirView();
+    let candidates = [];
+    try {
+      candidates = await collectBatchCandidates(doc, movie);
+    } catch (e) {
+      candidates = [];
+    }
+    if (batchRateLimited) {
+      return { ok: false, reason: "评论页被限流", abort: true };
+    }
+    // LTX 磁力：按日期降序（无日期最后），同日期按大小降序
+    const ltxList = candidates
+      .filter((it) => LTX_NAME_RE.test(String(it.name || "")))
+      .sort((a, b) => dateSortValue(b.date) - dateSortValue(a.date) || b.bytes - a.bytes);
+    if (!ltxList.length) {
+      await sendMessage({
+        type: "logEvent",
+        msg: "批量转存 " + tag + "：无 LTX 磁力（共 " + candidates.length + " 条磁力），跳过",
+      }).catch(() => {});
+      return { ok: false, reason: "无 LTX 磁力", skip: true };
+    }
+    await sendMessage({
+      type: "logEvent",
+      msg:
+        "批量转存 " + tag + "：共 " + candidates.length + " 条磁力，LTX " + ltxList.length +
+        " 条，标题=" + title,
+    }).catch(() => {});
+    // 依次尝试（最新 → 较旧）
+    for (let i = 0; i < ltxList.length; i++) {
+      if (batchStop) return { ok: false, reason: "已停止", stopped: true };
+      const cand = ltxList[i];
+      batchState.stage = "转存 LTX " + (i + 1) + "/" + ltxList.length;
+      if (activeTab === "dir") renderDirView();
+      const res = await transferBatchMagnet(cand, title, imageUrl, detailUrl);
+      if (res && res.ok) {
+        await sendMessage({
+          type: "logEvent",
+          msg:
+            "批量转存 " + tag + "：成功（LTX " + (i + 1) + "/" + ltxList.length + "：" +
+            (cand.name || cand.url) + "）",
+        }).catch(() => {});
+        return { ok: true, reason: "" };
+      }
+      const why = (res && res.error_msg) || "未知错误";
+      const addFailed = !res || res.addOk !== true;
+      await sendMessage({
+        type: "logEvent",
+        msg:
+          "批量转存 " + tag + "：LTX " + (i + 1) + "/" + ltxList.length + " 失败（阶段=" +
+          ((res && res.stage) || "?") + "，" + why + "），磁力=" + (cand.name || cand.url),
+      }).catch(() => {});
+      if (!addFailed) {
+        // 任务已添加成功、后续环节失败：不再尝试其它 LTX（避免重复任务/文件）
+        await sendMessage({
+          type: "logEvent",
+          msg: "批量转存 " + tag + "：任务已创建但后续处理失败，按策略不再尝试其它 LTX",
+        }).catch(() => {});
+        return { ok: false, reason: "后续处理失败：" + why };
+      }
+    }
+    await sendMessage({
+      type: "logEvent",
+      msg: "批量转存 " + tag + "：全部 " + ltxList.length + " 条 LTX 转存均失败",
+    }).catch(() => {});
+    return { ok: false, reason: "全部 LTX 均失败" };
+  }
+
+  /** 开始批量转存（跨标签页互斥；完成后自动刷新目录并重新匹配） */
+  async function startBatchTransfer() {
+    if (batchRunning) return;
+    if (!isJavdbHost(location.hostname)) {
+      showToast("仅 javdb 页面支持批量转存", "error");
+      return;
+    }
+    if (!matchDirs.length || !dirMatchStatus.ok) {
+      showToast("请先选择 115 目录并完成匹配", "error");
+      return;
+    }
+    const movies = getBatchPendingMovies();
+    if (!movies.length) {
+      showToast("当前页没有未收录影片", "info");
+      return;
+    }
+    // 跨标签页互斥锁（40 分钟过期）
+    try {
+      const st = await chrome.storage.local.get("m115BatchRunning");
+      const lock = st && st.m115BatchRunning;
+      if (lock && Date.now() - (lock.at || 0) < 40 * 60 * 1000) {
+        showToast("已有批量转存在运行中（其它标签页），请稍后再试", "error");
+        return;
+      }
+      await chrome.storage.local.set({ m115BatchRunning: { at: Date.now() } });
+    } catch (e) {
+      /* ignore */
+    }
+    if (
+      !window.confirm(
+        "将对当前页 " + movies.length + " 部未收录影片依次转存。\n" +
+          "每部需等待 115 下载完成（最长约 30 秒）再继续，可能较久；期间请勿刷新/关闭本页。\n" +
+          "会按 2~3 秒间隔请求 javdb，遇限流会冷却重试。\n确定开始吗？"
+      )
+    ) {
+      try {
+        await chrome.storage.local.remove("m115BatchRunning");
+      } catch (e) {
+        /* ignore */
+      }
+      return;
+    }
+    batchRunning = true;
+    batchStop = false;
+    batchRateLimited = false;
+    batchState = {
+      running: true,
+      total: movies.length,
+      done: 0,
+      success: 0,
+      fail: 0,
+      skip: 0,
+      current: "",
+      stage: "",
+      startedAt: Date.now(),
+      abortReason: "",
+    };
+    if (activeTab === "dir") renderDirView();
+    await sendMessage({
+      type: "logEvent",
+      msg:
+        "批量转存开始：当前页未收录影片 " + movies.length + " 部（已选目录 " + matchDirs.length +
+        " 个" + (matchRecursive ? "，含子目录" : "") + "）",
+    }).catch(() => {});
+    const startedAt = Date.now();
+    for (let i = 0; i < movies.length; i++) {
+      if (batchStop) {
+        batchState.abortReason = "用户停止";
+        break;
+      }
+      let r = null;
+      try {
+        r = await processBatchMovie(movies[i], i, movies.length);
+      } catch (e) {
+        r = { ok: false, reason: "异常：" + (e && e.message ? e.message : e) };
+      }
+      batchState.done++;
+      if (r && r.ok) batchState.success++;
+      else {
+        batchState.fail++;
+        if (r && r.skip) batchState.skip++;
+      }
+      if (r && r.abort) {
+        batchState.abortReason = "被网站限流中止（" + (r.reason || "") + "）";
+        await sendMessage({
+          type: "logEvent",
+          msg:
+            "批量转存中止：" + batchState.abortReason + "（已处理 " + batchState.done + "/" +
+            movies.length + "）",
+        }).catch(() => {});
+        break;
+      }
+      if (r && r.stopped) {
+        batchState.abortReason = "用户停止";
+        break;
+      }
+      if (activeTab === "dir") renderDirView();
+    }
+    const seconds = Math.round((Date.now() - startedAt) / 1000);
+    const summary =
+      "批量转存结束：共 " + movies.length + " 部，成功 " + batchState.success + "，失败 " +
+      batchState.fail + (batchState.skip ? "（其中无 LTX/跳过 " + batchState.skip + "）" : "") +
+      "，耗时 " + seconds + " 秒" + (batchState.abortReason ? "；" + batchState.abortReason : "");
+    await sendMessage({ type: "logEvent", msg: summary }).catch(() => {});
+    batchRunning = false;
+    batchState.running = false;
+    try {
+      await chrome.storage.local.remove("m115BatchRunning");
+    } catch (e) {
+      /* ignore */
+    }
+    if (activeTab === "dir") renderDirView();
+    showToast(summary, batchState.success > 0 ? "success" : "info");
+    // 完成后自动刷新目录并重新匹配（用户确认）
+    try {
+      await runDirMatch({ force: true });
+    } catch (e) {
+      /* ignore */
+    }
   }
 
   /**
@@ -2774,6 +3372,8 @@
   // 接收后台通知：115 下载完成、重命名进度、目录遍历进度等
   chrome.runtime.onMessage.addListener((msg) => {
     if (msg && msg.type === "jobUpdate") {
+      // 批量转存期间由批次自己记录进度，避免逐部弹出气泡/刷屏日志
+      if (batchRunning) return;
       showToast(msg.text || "", msg.ok ? "success" : "error");
       sendMessage({ type: "logEvent", msg: "[通知] " + (msg.text || "") }).catch(() => {});
       return;
@@ -2817,7 +3417,7 @@
   // 目录匹配：恢复上次选择的 115 目录并匹配当前页
   loadMatchDirFromStorage();
   // 目录匹配：页面新增番号元素（列表加载/翻页/SPA）时重新匹配（防抖，不重复请求）
-  if (isJavdbHost(location.hostname)) {
+  if (isDirMatchHost()) {
     try {
       const dirObserver = new MutationObserver(() => scheduleDirMatch(350));
       dirObserver.observe(document.documentElement, { childList: true, subtree: true });
