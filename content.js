@@ -420,8 +420,10 @@
    * 去掉标题末尾的括号及括号里的内容（用户规范）：如 "标题（ブルーレイディスク）" → "标题"；
    * 连续多个末尾括号依次全部去掉（"标题（A）（B）" → "标题"）。
    * **仅判断小括号（全角/半角圆括号 （）()），不判断【】等其它括号**。支持嵌套括号匹配。
-   * 同时去掉标题末尾以「生写真」开头的内容：
-   *  - 最后一个空格后的内容以「生写真」开头 → 去掉该段（如 "标题 生写真3枚付き" → "标题"）；
+   * 同时去掉标题末尾含「生写真」的内容（用户规范 A）：
+   *  - 最后一个空格后的内容包含「生写真」或「写真付き/写真付」→ 去掉该段
+   *    （如 "标题 生写真3枚付き" → "标题"、"标题 パンティと生写真付き" → "标题"、
+   *    "标题 パンティと写真付き" → "标题"、"标题 巨乳と生写真付き" → "标题"）；
    *  - 末尾固定文案「生写真3枚セット」（无空格时，规则同括号）；
    * 按空格分段后，若某一段整体被小括号包住（如 "（ブルーレイディスク）"），
    * 则去掉该段及其后的全部内容（如 "标题 （ブルーレイディスク） 特典" → "标题"）。
@@ -440,10 +442,13 @@
       const before = t;
       // 1) 末尾固定文案「生写真3枚セット」（无空格时）
       t = t.replace(suffixRe, "").trim();
-      // 2) 最后一个空格后的内容以「生写真」开头 → 去掉该段（含前面的空格）
+      // 2) 最后一个空格后的内容包含「生写真」或「写真付き/写真付」→ 去掉该段（含前面的空格）
       const sp = t.lastIndexOf(" ");
-      if (sp >= 0 && t.slice(sp + 1).startsWith("生写真")) {
-        t = t.slice(0, sp).trim();
+      if (sp >= 0) {
+        const seg = t.slice(sp + 1);
+        if (seg.includes("生写真") || /写真付/.test(seg)) {
+          t = t.slice(0, sp).trim();
+        }
       }
       // 3) 末尾括号（支持嵌套）
       const last = t.slice(-1);
@@ -1130,7 +1135,39 @@
       display: inline-flex; align-items: center; gap: 3px;
       font-size: 12px; color: #4e5969; cursor: pointer;
     }
+    .m115-batch-ltx {
+      display: inline-flex; align-items: center; gap: 3px;
+      font-size: 12px; color: #4e5969; cursor: pointer; user-select: none;
+    }
+    .m115-batch-ltx input[type="checkbox"] { margin: 0; }
     .m115-dir-tip { font-size: 11px; color: #86909c; padding-top: 2px; }
+    .m115-cleanlist {
+      max-height: 240px; overflow-y: auto;
+      border: 1px solid #f0f0f0; border-radius: 6px;
+      padding: 4px 6px; margin: 4px 0; background: #fafbfc;
+    }
+    .m115-cleanhead { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: #1d2129; }
+    .m115-cleangroup { border-top: 1px dashed #eef0f3; padding-top: 3px; margin-top: 3px; }
+    .m115-cleangroup:first-child { border-top: none; margin-top: 0; padding-top: 0; }
+    .m115-cleanheadrow { display: flex; align-items: center; gap: 4px; }
+    .m115-cleanheadrow input[type="checkbox"] { flex: none; margin: 0; }
+    .m115-cleandir {
+      font-size: 12px; font-weight: 600; color: #1d2129;
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+    .m115-cleanrow {
+      display: flex; align-items: center; gap: 4px;
+      font-size: 11px; color: #4e5969; line-height: 1.7;
+    }
+    .m115-cleanrow input[type="checkbox"] { flex: none; margin: 0; }
+    .m115-cleanrowtext { flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .m115-cleanrowkeep { color: #86909c; padding-left: 16px; }
+    .m115-cleanmini {
+      flex: none; font-size: 10px; line-height: 1.5; padding: 0 4px;
+      border: 1px solid #ffd6d6; border-radius: 4px; background: #fff;
+      color: #cf1322; cursor: pointer;
+    }
+    .m115-cleanmini:hover { background: #fff1f0; }
     .m115-dir-info b { color: #1d2129; }
     .m115-crumbbar {
       display: flex; flex-wrap: wrap; align-items: center; gap: 1px;
@@ -1338,6 +1375,7 @@
 
   /* ================= 批量转存（一键转存当前页未收录影片）状态 ================= */
   let batchRunning = false;
+  let batchOnlyLtx = true; // 「只转存 LTX」选项（默认勾选；粘性保存 m115BatchOnlyLtx）
   let batchStop = false;
   let batchRateLimited = false;
   let batchState = {
@@ -1351,6 +1389,16 @@
     stage: "",
     startedAt: 0,
     abortReason: "",
+  };
+
+  /* ================= 一键移除不在所选目录中的影片（清理 115 副本）状态 ================= */
+  let cleanupState = {
+    loading: false,
+    running: false,
+    preview: null,
+    error: "",
+    result: null,
+    excluded: new Set(),
   };
   let dirMatchStatus = {
     loading: false,
@@ -1932,6 +1980,12 @@
     const codes = Array.from(new Set(entries.map((e) => e.code)));
     const cidSig = cids.slice().sort().join(",");
     const sig = cidSig + "|" + (matchRecursive ? "r" : "d") + "|" + codes.slice().sort().join(",");
+    // 页面番号/目录选择变化后，旧的「清理预览」清单已不可靠 → 作废（避免按旧清单删除）
+    if (sig !== dirMatchSig && !cleanupState.loading && !cleanupState.running) {
+      if (cleanupState.preview || cleanupState.error) {
+        cleanupState = { loading: false, running: false, preview: null, error: "", result: null, excluded: new Set() };
+      }
+    }
     // 当前页没有番号 → 不请求后台
     if (!codes.length) {
       clearDirMarks();
@@ -2058,6 +2112,9 @@
     clearDirMarks();
     dirMatchSig = "";
     dirMatchMatched = new Set();
+    if (!cleanupState.loading && !cleanupState.running) {
+      cleanupState = { loading: false, running: false, preview: null, error: "", result: null, excluded: new Set() };
+    }
     dirMatchStatus = {
       loading: false,
       error: "",
@@ -2121,6 +2178,10 @@
         if (matchDirs.length) scheduleDirMatch(100);
         if (activeTab === "dir") renderDirView();
       }
+      if (changes.m115BatchOnlyLtx) {
+        batchOnlyLtx = changes.m115BatchOnlyLtx.newValue === false ? false : true;
+        if (activeTab === "dir") renderDirView();
+      }
       if (changes[HIDE_MODE_STORE] || changes[HIDE_MODE_STORE_LEGACY]) {
         const nv = changes[HIDE_MODE_STORE] ? changes[HIDE_MODE_STORE].newValue : undefined;
         if (nv === "none" || nv === "hide" || nv === "only") hideMode = nv;
@@ -2143,6 +2204,9 @@
         clearDirMarks();
         dirMatchSig = "";
         dirMatchMatched = new Set();
+        if (!cleanupState.loading && !cleanupState.running) {
+          cleanupState = { loading: false, running: false, preview: null, error: "", result: null, excluded: new Set() };
+        }
         dirMatchStatus = {
           loading: false,
           error: "",
@@ -2484,11 +2548,217 @@
         batchBox.appendChild(h("span", { text: "当前页未收录影片：" + pending.length + " 部" }));
         const startBtn = h("button", { class: "m115-dir-btn primary", text: "一键转存未收录影片" });
         startBtn.disabled = !pending.length;
-        startBtn.title = pending.length ? "按最新 LTX 依次尝试转存（每部等待完整链路）" : "当前页没有未收录影片";
+        startBtn.title = pending.length
+          ? (batchOnlyLtx ? "按最新 LTX 依次尝试转存（每部等待完整链路）" : "按最新磁力依次尝试转存（无 LTX 的影片用非 LTX；每部等待完整链路）")
+          : "当前页没有未收录影片";
         startBtn.addEventListener("click", () => startBatchTransfer());
         batchBox.appendChild(startBtn);
+        // 「只转存 LTX」选项（默认勾选；勾选=只转存有 LTX 的影片，不勾选=无 LTX 的影片也用非 LTX 转存）
+        const ltxLabel = h("label", { class: "m115-batch-ltx", title: "勾选：只转存有 LTX 磁力的影片；不勾选：没有 LTX 的影片也会用非 LTX 磁力转存" });
+        const ltxChk = document.createElement("input");
+        ltxChk.type = "checkbox";
+        ltxChk.checked = batchOnlyLtx !== false;
+        ltxChk.addEventListener("change", () => {
+          batchOnlyLtx = !!ltxChk.checked;
+          try {
+            chrome.storage.local.set({ m115BatchOnlyLtx: batchOnlyLtx });
+          } catch (e) {
+            /* ignore */
+          }
+          renderDirView();
+        });
+        ltxLabel.appendChild(ltxChk);
+        ltxLabel.appendChild(document.createTextNode(" 只转存 LTX"));
+        batchBox.appendChild(ltxLabel);
       }
       info.appendChild(batchBox);
+    }
+
+    // 一键移除不在所选目录中的影片（javdb；先搜索预览清单再确认删除）
+    if (isJavdbHost(location.hostname) && !isMovieDetailPage() && matchDirs.length && dirMatchStatus.ok) {
+      const cleanBox = h("div", { class: "m115-dir-opt m115-cleanbox" });
+      if (cleanupState.loading) {
+        cleanBox.appendChild(
+          h("span", { text: "正在搜索 115 并比对所选目录（可能需要一些时间）…" })
+        );
+      } else if (cleanupState.running) {
+        cleanBox.appendChild(h("span", { text: "正在移除 115 中不在所选目录的条目…" }));
+      } else if (cleanupState.preview) {
+        const pv = cleanupState.preview;
+        const delItems = pv.items || [];
+        const keepItems = pv.keepItems || [];
+        const excluded = cleanupState.excluded;
+        const selCount = delItems.filter((it) => !excluded.has(String(it.fid))).length;
+        const pvHead = h("div", { class: "m115-cleanhead" });
+        pvHead.appendChild(
+          h("div", {
+            text:
+              "待移除 " + delItems.length + " 项（已选 " + selCount + " 项），保留 " + keepItems.length + " 项" +
+              (pv.skippedCodes && pv.skippedCodes.length
+                ? "；跳过 " + pv.skippedCodes.length + " 个未定位到所选副本的番号"
+                : ""),
+          })
+        );
+        const allBtn = h("button", { class: "m115-dir-btn", text: "全选" });
+        allBtn.addEventListener("click", () => {
+          cleanupState.excluded = new Set();
+          renderDirView();
+        });
+        const noneBtn = h("button", { class: "m115-dir-btn", text: "全不选" });
+        noneBtn.addEventListener("click", () => {
+          cleanupState.excluded = new Set(delItems.map((it) => String(it.fid)));
+          renderDirView();
+        });
+        pvHead.appendChild(h("div", { class: "m115-dir-rowbtns" }, allBtn, noneBtn));
+        cleanBox.appendChild(pvHead);
+
+        // 按所在目录（pid）分组，目录名显示搜索响应的 dp（父目录名；缺失用目录ID）
+        const groups = new Map();
+        const ensureGroup = (pid, dirName) => {
+          const key = String(pid || "");
+          if (!groups.has(key)) groups.set(key, { pid: key, dirName: dirName || "", del: [], keep: [] });
+          const g = groups.get(key);
+          if (!g.dirName && dirName) g.dirName = dirName;
+          return g;
+        };
+        for (const it of delItems) ensureGroup(it.pid, it.dirName).del.push(it);
+        for (const it of keepItems) ensureGroup(it.pid, it.dirName).keep.push(it);
+
+        const list = h("div", { class: "m115-cleanlist" });
+        const SHOW_LIMIT = 200;
+        let shownDel = 0;
+        let shownKeep = 0;
+        for (const g of groups.values()) {
+          const groupRows = h("div", { class: "m115-cleangroup" });
+          const header = h("div", { class: "m115-cleanheadrow" });
+          if (g.del.length) {
+            const allSel = g.del.every((it) => !excluded.has(String(it.fid)));
+            const someSel = g.del.some((it) => !excluded.has(String(it.fid)));
+            const gChk = document.createElement("input");
+            gChk.type = "checkbox";
+            gChk.checked = allSel;
+            gChk.indeterminate = !allSel && someSel;
+            gChk.title = "切换该目录下全部待移除项";
+            gChk.addEventListener("change", () => {
+              for (const it of g.del) {
+                if (gChk.checked) excluded.delete(String(it.fid));
+                else excluded.add(String(it.fid));
+              }
+              renderDirView();
+            });
+            header.appendChild(gChk);
+          }
+          const dirTitle =
+            "📁 " + (g.dirName || "目录ID：" + g.pid) + "（待移除 " + g.del.length +
+            (g.keep.length ? "，保留 " + g.keep.length : "") + "）";
+          header.appendChild(h("span", { class: "m115-cleandir", title: dirTitle, text: dirTitle }));
+          groupRows.appendChild(header);
+
+          for (const it of g.del) {
+            if (shownDel >= SHOW_LIMIT) continue;
+            shownDel++;
+            const key = String(it.fid);
+            const chk = document.createElement("input");
+            chk.type = "checkbox";
+            chk.checked = !excluded.has(key);
+            chk.addEventListener("change", () => {
+              if (chk.checked) excluded.delete(key);
+              else excluded.add(key);
+              renderDirView();
+            });
+            const row = h(
+              "div",
+              { class: "m115-cleanrow" },
+              chk,
+              h("span", { class: "m115-cleanrowtext", title: it.n, text: cleanupItemLabel(it) })
+            );
+            // 「不移除该影片」：对影片条目（视频/目录），一键切换同番号所有目录下的待移除项
+            if (it.code && (isVideoName(it.n) || !it.isFile)) {
+              const codeItems = delItems.filter((x) => x.code === it.code);
+              const allExcluded =
+                codeItems.length > 0 && codeItems.every((x) => excluded.has(String(x.fid)));
+              const codeBtn = h("button", {
+                class: "m115-cleanmini",
+                text: allExcluded ? "恢复移除该影片" : "不移除该影片",
+              });
+              codeBtn.title = allExcluded
+                ? "恢复移除该影片（全部目录下的同番号条目）"
+                : "不移除该影片（同番号在所有目录下的条目都不删）";
+              codeBtn.addEventListener("click", () => {
+                for (const x of codeItems) {
+                  if (allExcluded) excluded.delete(String(x.fid));
+                  else excluded.add(String(x.fid));
+                }
+                renderDirView();
+              });
+              row.appendChild(codeBtn);
+            }
+            groupRows.appendChild(row);
+          }
+          for (const it of g.keep) {
+            if (shownKeep >= SHOW_LIMIT) continue;
+            shownKeep++;
+            groupRows.appendChild(
+              h("div", {
+                class: "m115-cleanrow m115-cleanrowkeep",
+                title: it.n,
+                text: "🔒 " + cleanupItemLabel(it) + "（保留：" + cleanupKeepReason(it.keepReason) + "）",
+              })
+            );
+          }
+          list.appendChild(groupRows);
+        }
+        if (shownDel < delItems.length || shownKeep < keepItems.length) {
+          list.appendChild(
+            h("div", {
+              class: "m115-cleanrow",
+              text: "… 条目较多，待移除/保留各仅显示前 " + SHOW_LIMIT + " 项",
+            })
+          );
+        }
+        cleanBox.appendChild(list);
+
+        const okBtn = h("button", {
+          class: "m115-dir-btn danger",
+          text: "确认移除 " + selCount + " 项",
+        });
+        okBtn.disabled = !selCount;
+        okBtn.addEventListener("click", () => confirmDirCleanup());
+        const cancelBtn = h("button", { class: "m115-dir-btn", text: "取消" });
+        cancelBtn.addEventListener("click", () => {
+          cleanupState.preview = null;
+          cleanupState.excluded = new Set();
+          renderDirView();
+        });
+        cleanBox.appendChild(h("div", { class: "m115-dir-rowbtns" }, okBtn, cancelBtn));
+      } else if (cleanupState.error) {
+        cleanBox.appendChild(h("span", { text: "预览失败：" + cleanupState.error }));
+        const retryBtn = h("button", { class: "m115-dir-btn", text: "重试" });
+        retryBtn.addEventListener("click", () => startDirCleanupPreview());
+        cleanBox.appendChild(retryBtn);
+      } else {
+        const codes = getCleanupCodes();
+        cleanBox.appendChild(h("span", { text: "当前页已在所选目录的影片：" + codes.length + " 部" }));
+        const cBtn = h("button", { class: "m115-dir-btn", text: "一键移除不在所选目录中的影片" });
+        cBtn.disabled = !codes.length || batchRunning;
+        cBtn.title = codes.length
+          ? "搜索 115，移除不在所选目录中的同名条目（先展示清单确认）"
+          : "当前页没有已存在于所选目录的影片";
+        cBtn.addEventListener("click", () => startDirCleanupPreview());
+        cleanBox.appendChild(cBtn);
+      }
+      if (cleanupState.result) {
+        const r = cleanupState.result;
+        cleanBox.appendChild(
+          h("div", {
+            text:
+              r.ok
+                ? "上次移除结果：成功移除 " + (r.removed || 0) + " 项（" + (r.groups || 0) + " 次删除请求）"
+                : "上次移除结果：失败：" + (r.error_msg || r.error || "未知错误"),
+          })
+        );
+      }
+      info.appendChild(cleanBox);
     }
     body.appendChild(info);
 
@@ -2794,35 +3064,55 @@
     if (batchRateLimited) {
       return { ok: false, reason: "评论页被限流", abort: true };
     }
-    // LTX 磁力：按日期降序（无日期最后），同日期按大小降序
-    const ltxList = candidates
-      .filter((it) => LTX_NAME_RE.test(String(it.name || "")))
+    // 排序：按日期降序（无日期最后），同日期按大小降序
+    const sortedAll = candidates
+      .slice()
       .sort((a, b) => dateSortValue(b.date) - dateSortValue(a.date) || b.bytes - a.bytes);
-    if (!ltxList.length) {
+    // 选项 A（用户确认）：有 LTX 的影片只用 LTX（不论该选项是否勾选）；
+    // 没有 LTX 时：勾选「只转存 LTX」→ 跳过；未勾选 → 用非 LTX（全部磁力）按最新转存
+    const ltxList = sortedAll.filter((it) => LTX_NAME_RE.test(String(it.name || "")));
+    let candList = [];
+    let kind = "";
+    if (ltxList.length) {
+      candList = ltxList;
+      kind = "LTX";
+    } else if (batchOnlyLtx) {
       await sendMessage({
         type: "logEvent",
-        msg: "批量转存 " + tag + "：无 LTX 磁力（共 " + candidates.length + " 条磁力），跳过",
+        msg:
+          "批量转存 " + tag + "：无 LTX 磁力（只转存 LTX 已开启，共 " + candidates.length +
+          " 条磁力），跳过",
       }).catch(() => {});
       return { ok: false, reason: "无 LTX 磁力", skip: true };
+    } else {
+      candList = sortedAll;
+      kind = "非 LTX";
+    }
+    if (!candList.length) {
+      await sendMessage({
+        type: "logEvent",
+        msg: "批量转存 " + tag + "：没有可用磁力（页面与评论均无），跳过",
+      }).catch(() => {});
+      return { ok: false, reason: "无磁力", skip: true };
     }
     await sendMessage({
       type: "logEvent",
       msg:
         "批量转存 " + tag + "：共 " + candidates.length + " 条磁力，LTX " + ltxList.length +
-        " 条，标题=" + title,
+        " 条（本次尝试 " + candList.length + " 条 " + kind + "），标题=" + title,
     }).catch(() => {});
-    // 依次尝试（最新 → 较旧）
-    for (let i = 0; i < ltxList.length; i++) {
+    // 依次尝试（最新 → 较旧）；添加失败换下一个，任务已创建但后续失败则不再换
+    for (let i = 0; i < candList.length; i++) {
       if (batchStop) return { ok: false, reason: "已停止", stopped: true };
-      const cand = ltxList[i];
-      batchState.stage = "转存 LTX " + (i + 1) + "/" + ltxList.length;
+      const cand = candList[i];
+      batchState.stage = "转存 " + kind + " " + (i + 1) + "/" + candList.length;
       if (activeTab === "dir") renderDirView();
       const res = await transferBatchMagnet(cand, title, imageUrl, detailUrl);
       if (res && res.ok) {
         await sendMessage({
           type: "logEvent",
           msg:
-            "批量转存 " + tag + "：成功（LTX " + (i + 1) + "/" + ltxList.length + "：" +
+            "批量转存 " + tag + "：成功（" + kind + " " + (i + 1) + "/" + candList.length + "：" +
             (cand.name || cand.url) + "）",
         }).catch(() => {});
         return { ok: true, reason: "" };
@@ -2832,23 +3122,23 @@
       await sendMessage({
         type: "logEvent",
         msg:
-          "批量转存 " + tag + "：LTX " + (i + 1) + "/" + ltxList.length + " 失败（阶段=" +
+          "批量转存 " + tag + "：" + kind + " " + (i + 1) + "/" + candList.length + " 失败（阶段=" +
           ((res && res.stage) || "?") + "，" + why + "），磁力=" + (cand.name || cand.url),
       }).catch(() => {});
       if (!addFailed) {
-        // 任务已添加成功、后续环节失败：不再尝试其它 LTX（避免重复任务/文件）
+        // 任务已添加成功、后续环节失败：不再尝试其它磁力（避免重复任务/文件）
         await sendMessage({
           type: "logEvent",
-          msg: "批量转存 " + tag + "：任务已创建但后续处理失败，按策略不再尝试其它 LTX",
+          msg: "批量转存 " + tag + "：任务已创建但后续处理失败，按策略不再尝试其它磁力",
         }).catch(() => {});
         return { ok: false, reason: "后续处理失败：" + why };
       }
     }
     await sendMessage({
       type: "logEvent",
-      msg: "批量转存 " + tag + "：全部 " + ltxList.length + " 条 LTX 转存均失败",
+      msg: "批量转存 " + tag + "：全部 " + candList.length + " 条 " + kind + " 转存均失败",
     }).catch(() => {});
-    return { ok: false, reason: "全部 LTX 均失败" };
+    return { ok: false, reason: "全部 " + kind + " 均失败" };
   }
 
   /** 开始批量转存（跨标签页互斥；完成后自动刷新目录并重新匹配） */
@@ -2882,6 +3172,10 @@
     if (
       !window.confirm(
         "将对当前页 " + movies.length + " 部未收录影片依次转存。\n" +
+          "只转存 LTX：" +
+          (batchOnlyLtx
+            ? "开启（只转存有 LTX 磁力的影片，无 LTX 的跳过）"
+            : "关闭（没有 LTX 的影片也会用非 LTX 磁力转存）") + "\n" +
           "每部需等待 115 下载完成（最长约 30 秒）再继续，可能较久；期间请勿刷新/关闭本页。\n" +
           "会按 2~3 秒间隔请求 javdb，遇限流会冷却重试。\n确定开始吗？"
       )
@@ -2913,7 +3207,8 @@
       type: "logEvent",
       msg:
         "批量转存开始：当前页未收录影片 " + movies.length + " 部（已选目录 " + matchDirs.length +
-        " 个" + (matchRecursive ? "，含子目录" : "") + "）",
+        " 个" + (matchRecursive ? "，含子目录" : "") + "，只转存 LTX：" +
+        (batchOnlyLtx ? "是" : "否") + "）",
     }).catch(() => {});
     const startedAt = Date.now();
     for (let i = 0; i < movies.length; i++) {
@@ -2970,6 +3265,134 @@
     } catch (e) {
       /* ignore */
     }
+  }
+
+  /* ================= 一键移除不在所选目录中的影片（清理 115 副本） ================= */
+
+  const VIDEO_EXT_RE = /\.(mp4|mkv|avi|wmv|mov|m4v|ts|m2ts|mts|mpg|mpeg|rmvb|rm|flv|webm|iso|vob|3gp|divx|f4v)$/i;
+  const IMAGE_EXT_RE = /\.(jpg|jpeg|png|webp|gif|bmp|avif|heic)$/i;
+  function isVideoName(n) {
+    return VIDEO_EXT_RE.test(String(n || ""));
+  }
+  function isImageName(n) {
+    return IMAGE_EXT_RE.test(String(n || ""));
+  }
+  /** 清理条目展示标签（按扩展名标注 影片/图片/目录/其它） */
+  function cleanupItemLabel(it) {
+    const name = String((it && it.n) || "");
+    if (!it || !it.isFile) return "📁 " + name;
+    if (isVideoName(name)) return "📹 " + name;
+    if (isImageName(name)) return "🖼 " + name;
+    return "📄 " + name;
+  }
+  function cleanupKeepReason(r) {
+    return r === "selected"
+      ? "在所选目录中"
+      : r === "cloud"
+        ? "云下载目录"
+        : r === "protected"
+          ? "所选目录/祖先目录"
+          : "保留";
+  }
+
+  /** 当前页「已在所选目录中」的番号（按卡片顺序去重；仅 javdb 列表页） */
+  function getCleanupCodes() {
+    if (!isJavdbHost(location.hostname)) return [];
+    if (isMovieDetailPage()) return [];
+    if (!matchDirs.length || !dirMatchStatus.ok) return [];
+    const seen = new Set();
+    const out = [];
+    for (const { code } of collectPageCards()) {
+      if (!code) continue;
+      if (!dirMatchMatched.has(code)) continue;
+      if (seen.has(code)) continue;
+      seen.add(code);
+      out.push(code);
+    }
+    return out;
+  }
+
+  /** 预览：搜索 115 并分类（不删除）→ 展示待移除清单等待确认 */
+  async function startDirCleanupPreview() {
+    if (cleanupState.loading || cleanupState.running || batchRunning) return;
+    if (!isJavdbHost(location.hostname)) {
+      showToast("仅 javdb 页面支持", "error");
+      return;
+    }
+    const codes = getCleanupCodes();
+    if (!codes.length) {
+      showToast("当前页没有已存在于所选目录的影片", "info");
+      return;
+    }
+    cleanupState = { loading: true, running: false, preview: null, error: "", result: null, excluded: new Set() };
+    if (activeTab === "dir") renderDirView();
+    let res = null;
+    try {
+      res = await sendMessage({
+        type: "previewDirCleanup",
+        codes,
+        dirs: matchDirs.map((d) => ({
+          cid: String(d.cid),
+          crumbs: (d.crumbs || []).map((c) => ({ cid: String(c.cid), name: c.name })),
+        })),
+      });
+    } catch (e) {
+      res = null;
+    }
+    cleanupState.loading = false;
+    if (res && res.ok) {
+      cleanupState.preview = res;
+      sendMessage({
+        type: "logEvent",
+        msg:
+          "清理预览完成：待移除 " + (res.items || []).length + " 项，保留 " + (res.keepCount || 0) + " 项" +
+          (res.skippedCodes && res.skippedCodes.length
+            ? "，跳过 " + res.skippedCodes.length + " 个未定位到所选副本的番号（" + res.skippedCodes.join(",") + "）"
+            : ""),
+      }).catch(() => {});
+    } else {
+      cleanupState.error = (res && res.error) || "预览失败";
+    }
+    if (activeTab === "dir") renderDirView();
+  }
+
+  /** 确认移除：只提交勾选的（未被「不移除」的）条目；后台按 pid 分组批量删除（尽量少请求） */
+  async function confirmDirCleanup() {
+    const pv = cleanupState.preview;
+    if (!pv || !pv.items || !pv.items.length || cleanupState.running || cleanupState.loading) return;
+    const selected = pv.items.filter((it) => !cleanupState.excluded.has(String(it.fid)));
+    if (!selected.length) {
+      showToast("没有勾选要移除的条目（可勾选或取消「不移除该影片」）", "info");
+      return;
+    }
+    if (
+      !window.confirm(
+        "确认从 115 移除这 " + selected.length + " 项不在所选目录中的条目吗？\n" +
+          "（删除后进入 115 回收站，可在回收站恢复）"
+      )
+    ) {
+      return;
+    }
+    cleanupState.running = true;
+    if (activeTab === "dir") renderDirView();
+    let res = null;
+    try {
+      res = await sendMessage({
+        type: "executeDirCleanup",
+        items: selected.map((it) => ({ fid: it.fid, pid: it.pid, n: it.n, code: it.code })),
+      });
+    } catch (e) {
+      res = null;
+    }
+    cleanupState.running = false;
+    cleanupState.preview = null;
+    cleanupState.excluded = new Set();
+    cleanupState.result = res || { ok: false, error_msg: "执行失败" };
+    if (activeTab === "dir") renderDirView();
+    showToast(
+      res && res.ok ? "已移除 " + (res.removed || 0) + " 项" : "移除失败：" + ((res && (res.error_msg || res.error)) || "未知错误"),
+      res && res.ok ? "success" : "error"
+    );
   }
 
   /**
@@ -3406,6 +3829,14 @@
   try {
     chrome.storage.local.get("m115LtxFilter", (o) => {
       ltxFilter = !!(o && o.m115LtxFilter);
+    });
+  } catch (e) {
+    /* ignore */
+  }
+  try {
+    chrome.storage.local.get("m115BatchOnlyLtx", (o) => {
+      batchOnlyLtx = o && o.m115BatchOnlyLtx === false ? false : true;
+      if (activeTab === "dir") renderDirView();
     });
   } catch (e) {
     /* ignore */

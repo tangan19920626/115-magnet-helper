@@ -1503,6 +1503,307 @@ async function matchDirCodesMulti(cids, codes, opts) {
   };
 }
 
+/* ================= 一键移除不在所选目录中的影片（清理 115 副本） ================= */
+
+/** 番号边界匹配：名称以番号开头，且番号之后不能紧跟字母/数字（避免 SSIS-115 命中 SSIS-1150） */
+function codeBoundaryMatch(name, code) {
+  const n = String(name || "").toLowerCase();
+  const c = String(code || "").toLowerCase();
+  if (!c || n.indexOf(c) !== 0) return false;
+  const next = n.charAt(c.length);
+  return !next || !/[a-z0-9]/.test(next);
+}
+
+/** 递归收集若干目录及其所有子目录的 id（用于判断条目是否在所选目录内）；带上限；防循环 */
+async function collectSubtreeDirIds(rootCids, budget) {
+  const dirIds = new Set();
+  const visited = new Set();
+  const queue = [];
+  for (const r of rootCids || []) {
+    const cid = String(r || "");
+    if (!cid) continue;
+    dirIds.add(cid); // 根目录本身务必计入
+    queue.push({ cid, depth: 0 });
+  }
+  while (queue.length) {
+    if (Date.now() - budget.startedAt > DIR_REC_TIME_BUDGET) {
+      budget.truncated = true;
+      break;
+    }
+    if (budget.dirsLeft <= 0) {
+      budget.truncated = true;
+      break;
+    }
+    if (budget.pagesLeft <= 0) {
+      budget.truncated = true;
+      break;
+    }
+    const cur = queue.shift();
+    const cid = cur.cid;
+    if (!cid || visited.has(cid)) continue; // 防循环
+    visited.add(cid);
+    dirIds.add(cid);
+    budget.dirsLeft--;
+    let r = null;
+    try {
+      r = await listDirEntriesPaged(cid, budget);
+    } catch (e) {
+      budget.failed.push({ cid, error: e && e.message ? e.message : String(e) });
+      continue;
+    }
+    if (r.truncated) budget.truncated = true;
+    for (const e of r.entries) {
+      if (!e.isDir || !e.cid) continue;
+      if (cur.depth >= DIR_REC_MAX_DEPTH) {
+        budget.truncated = true;
+        continue;
+      }
+      if (!visited.has(e.cid)) queue.push({ cid: e.cid, depth: cur.depth + 1 });
+    }
+    if (budget.pagesLeft <= 0) {
+      budget.truncated = true;
+      break;
+    }
+  }
+  return { dirIds, truncated: !!budget.truncated, failed: budget.failed || [] };
+}
+
+/** 分页搜索 115 中名称以某番号开头的全部条目（边界匹配） */
+async function searchAllFilesByCode(code) {
+  const out = [];
+  const seen = new Set();
+  let offset = 0;
+  const LIMIT = 30;
+  for (let page = 0; page < 20; page++) {
+    const q = new URLSearchParams({
+      offset: String(offset),
+      limit: String(LIMIT),
+      search_value: code,
+      date: "",
+      aid: "1",
+      cid: "0",
+      pick_code: "",
+      type: "",
+      count_folders: "1",
+      source: "",
+      format: "json",
+    });
+    const json = await requestJson("https://webapi.115.com/files/search?" + q.toString());
+    if (!json || json.state === false) {
+      throw new Error(
+        "115搜索失败：" + ((json && json.error_msg) || (json && json.error) || "state=false")
+      );
+    }
+    const data = Array.isArray(json.data) ? json.data : [];
+    for (const d of data) {
+      const n = String(d.n || "");
+      if (!codeBoundaryMatch(n, code)) continue;
+      const isFile = d.fid != null && String(d.fid) !== "";
+      const id = isFile ? String(d.fid) : String(d.cid || "");
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      out.push({
+        n,
+        isFile,
+        id,
+        parentPid: isFile ? String(d.cid || "") : String(d.pid || ""),
+        dirName: String(d.dp || ""), // 父目录名称（115 搜索响应自带 dp，无需额外请求）
+        size: Number(d.s) || 0,
+      });
+    }
+    offset += data.length;
+    if (!data.length) break;
+    if (json.count !== undefined && json.count !== null && offset >= Number(json.count)) break;
+    if (data.length < LIMIT) break;
+  }
+  return out;
+}
+
+/**
+ * 预览清理（不删除）：对当前页已在所选目录的番号搜索 115，分类为 保留 / 待移除
+ *  - 在所选目录子树内、云下载目录子树内、已选目录及其祖先（crumbs）→ 保留
+ *  - 其它 → 待移除（返回清单 + 汇总）
+ * 安全：所选目录子树遍历被截断/有目录读取失败 → 中止（避免误删）；某番号搜索结果里
+ * 在所选目录的副本为 0 → 该番号跳过不删（无法确认“所选副本”）。
+ */
+async function previewDirCleanup(codes, dirList) {
+  const codesList = Array.from(
+    new Set((codes || []).map((c) => String(c || "").trim().toUpperCase()).filter(Boolean))
+  );
+  const dirs = Array.isArray(dirList) ? dirList : [];
+  const roots = dirs.map((d) => String((d && d.cid) || "")).filter(Boolean);
+  if (!roots.length) return { ok: false, error: "未选择目录" };
+  if (!codesList.length) return { ok: false, error: "没有需要处理的影片" };
+  // 1) 允许目录：已选目录及其所有子目录
+  const budget = {
+    pagesLeft: DIR_REC_MAX_PAGES,
+    dirsLeft: DIR_REC_MAX_DIRS,
+    startedAt: Date.now(),
+    truncated: false,
+    failed: [],
+  };
+  const sub = await collectSubtreeDirIds(roots, budget);
+  if (sub.truncated) {
+    return { ok: false, error: "所选目录子目录过多（超过遍历上限），为避免误删已中止" };
+  }
+  if (sub.failed && sub.failed.length) {
+    return {
+      ok: false,
+      error: "所选目录部分子目录读取失败（" + sub.failed.length + " 个），为避免误删已中止",
+    };
+  }
+  const allowed = sub.dirIds;
+  // 2) 受保护：已选目录及其祖先（crumbs 里有各层 cid）→ 绝不删除
+  const protectedIds = new Set();
+  for (const d of dirs) {
+    if (!d) continue;
+    if (d.cid) protectedIds.add(String(d.cid));
+    for (const c of d.crumbs || []) {
+      const id = String((c && c.cid) || "");
+      if (id) protectedIds.add(id);
+    }
+  }
+  // 3) 云下载目录及其子树 → 排除（不删除云下载目录里的内容）
+  const cloudIds = new Set();
+  let cloudCid = "";
+  try {
+    cloudCid = await getYunDownloadCid();
+  } catch (e) {
+    cloudCid = "";
+  }
+  if (!cloudCid) {
+    // 无法定位云下载目录 → 不能保证排除它 → 中止（避免误删）
+    return { ok: false, error: "未能定位「云下载」目录（无法排除保护），为避免误删已中止" };
+  }
+  try {
+    const cb = {
+      pagesLeft: 80,
+      dirsLeft: 80,
+      startedAt: Date.now(),
+      truncated: false,
+      failed: [],
+    };
+    const cs = await collectSubtreeDirIds([cloudCid], cb);
+    for (const id of cs.dirIds) cloudIds.add(id);
+  } catch (e) {
+    /* ignore */
+  }
+  const items = [];
+  const keepItems = [];
+  const summaryByCode = [];
+  let keepCount = 0;
+  const skippedCodes = [];
+  for (const code of codesList) {
+    let results = [];
+    try {
+      results = await searchAllFilesByCode(code);
+    } catch (e) {
+      summaryByCode.push({ code, error: e && e.message ? e.message : String(e) });
+      continue;
+    }
+    let keptInSelected = 0;
+    const candidates = [];
+    for (const r of results) {
+      let inSelected = false;
+      let inCloud = false;
+      let isProtected = false;
+      if (r.isFile) {
+        inSelected = allowed.has(r.parentPid);
+        inCloud = cloudIds.has(r.parentPid);
+        isProtected = protectedIds.has(r.id);
+      } else {
+        inSelected = allowed.has(r.id) || allowed.has(r.parentPid);
+        inCloud = cloudIds.has(r.id) || cloudIds.has(r.parentPid);
+        isProtected = protectedIds.has(r.id);
+      }
+      if (inSelected) keptInSelected++;
+      if (inSelected || inCloud || isProtected) {
+        keepCount++;
+        keepItems.push({
+          fid: r.id,
+          pid: r.parentPid,
+          n: r.n,
+          isFile: r.isFile,
+          dirName: r.dirName || "",
+          code,
+          keepReason: inSelected ? "selected" : inCloud ? "cloud" : "protected",
+        });
+        continue;
+      }
+      candidates.push(r);
+    }
+    if (!keptInSelected && candidates.length) {
+      // 搜索结果里没有“在所选目录中”的副本 → 无法确认，跳过（防误删）
+      skippedCodes.push(code);
+      summaryByCode.push({ code, results: results.length, keptInSelected: 0, skipped: candidates.length });
+      continue;
+    }
+    for (const r of candidates) {
+      items.push({
+        fid: r.id,
+        pid: r.parentPid,
+        n: r.n,
+        isFile: r.isFile,
+        code,
+        dirName: r.dirName || "",
+      });
+    }
+    summaryByCode.push({
+      code,
+      results: results.length,
+      keptInSelected,
+      deleteCount: candidates.length,
+    });
+  }
+  return {
+    ok: true,
+    items,
+    keepItems,
+    keepCount,
+    skippedCodes,
+    summaryByCode,
+    allowedDirCount: allowed.size,
+    cloudDirCount: cloudIds.size,
+  };
+}
+
+/**
+ * 执行清理：按父目录 pid 分组批量删除（每个 pid 一次 rb/delete，fid[i] 批量带上）→ 尽量少请求。
+ */
+async function executeDirCleanup(items) {
+  const groups = new Map();
+  let total = 0;
+  for (const it of items || []) {
+    const pid = String((it && it.pid) || "");
+    const fid = String((it && it.fid) || "");
+    if (!fid) continue;
+    if (!groups.has(pid)) groups.set(pid, []);
+    groups.get(pid).push({ fid, n: (it && it.n) || "", code: (it && it.code) || "" });
+    total++;
+  }
+  let removed = 0;
+  const errors = [];
+  for (const [pid, list] of groups) {
+    const r = await deleteFiles(pid, list.map((x) => x.fid));
+    if (r.ok) {
+      removed += list.length;
+      for (const x of list) {
+        await appendLog(
+          "ok",
+          "清理 115 副本：已移除「" + x.n + "」（番号 " + x.code + "，fid=" + x.fid + "，pid=" + pid + "）"
+        );
+      }
+    } else {
+      errors.push({ pid, count: list.length, error: r.error_msg });
+      await appendLog(
+        "error",
+        "清理 115 副本：移除失败（pid=" + pid + "，" + list.length + " 项）：" + r.error_msg
+      );
+    }
+  }
+  return { ok: errors.length === 0, removed, total, groups: groups.size, errors };
+}
+
 /** 浏览 115 目录：列出子目录（有 uid 的是文件 → 过滤掉） */
 async function list115SubDirs(cid) {
   const q = new URLSearchParams({
@@ -1783,6 +2084,42 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         sendResponse(r);
       })
       .catch((e) => sendResponse({ ok: false, error: String(e && e.message ? e.message : e) }));
+    return true;
+  }
+
+  // 清理副本预览：搜索 115，返回「不在所选目录」的待移除清单（不删除）
+  if (msg.type === "previewDirCleanup") {
+    previewDirCleanup(msg.codes, msg.dirs)
+      .then((r) => {
+        if (r && r.ok) {
+          appendLog(
+            "info",
+            "清理预览：番号 " + (msg.codes || []).length + " 个，待移除 " + (r.items || []).length +
+              " 项，保留 " + (r.keepCount || 0) + " 项（所选目录子树 " + (r.allowedDirCount || 0) +
+              " 个，云下载目录子树 " + (r.cloudDirCount || 0) + " 个）"
+          );
+        } else {
+          appendLog("error", "清理预览失败：" + ((r && r.error) || "未知错误"));
+        }
+        sendResponse(r);
+      })
+      .catch((e) => sendResponse({ ok: false, error: String(e && e.message ? e.message : e) }));
+    return true;
+  }
+
+  // 清理副本执行：按 pid 分组批量 rb/delete（尽量少请求）
+  if (msg.type === "executeDirCleanup") {
+    executeDirCleanup(Array.isArray(msg.items) ? msg.items : [])
+      .then((r) => {
+        appendLog(
+          r.ok ? "ok" : "error",
+          "清理完成：移除 " + (r.removed || 0) + "/" + (r.total || 0) + " 项" +
+            (r.groups ? "（" + r.groups + " 次删除请求）" : "") +
+            (r.errors && r.errors.length ? "，失败 " + r.errors.length + " 组" : "")
+        );
+        sendResponse(r);
+      })
+      .catch((e) => sendResponse({ ok: false, error_msg: String(e && e.message ? e.message : e) }));
     return true;
   }
 
