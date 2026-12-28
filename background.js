@@ -173,19 +173,34 @@ function getLog() {
   });
 }
 
+// 日志写入队列：appendLog 是「读 storage → push → 写回」，并发调用会互相覆盖导致日志丢失；
+// 这里串行化所有写入（时间戳仍在调用时记录，顺序保持事件发生顺序）。
+let logWriteChain = Promise.resolve();
+
 /** 追加一条日志：level 为 "info" / "ok" / "error" */
-async function appendLog(level, msg) {
-  try {
-    const log = await getLog();
-    log.push({ t: Date.now(), level, msg: String(msg) });
-    if (log.length > LOG_MAX) log.splice(0, log.length - LOG_MAX);
-    await new Promise((res) => chrome.storage.local.set({ [LOG_KEY]: log }, () => res()));
-  } catch (e) {
-    /* 日志失败不影响主流程 */
-  }
+function appendLog(level, msg) {
+  const entry = { t: Date.now(), level, msg: String(msg) };
+  logWriteChain = logWriteChain
+    .catch(() => {})
+    .then(async () => {
+      try {
+        const log = await getLog();
+        log.push(entry);
+        if (log.length > LOG_MAX) log.splice(0, log.length - LOG_MAX);
+        await new Promise((res) => chrome.storage.local.set({ [LOG_KEY]: log }, () => res()));
+      } catch (e) {
+        /* 日志失败不影响主流程 */
+      }
+    });
+  return logWriteChain;
 }
 
 async function clearLog() {
+  try {
+    await logWriteChain;
+  } catch (e) {
+    /* ignore */
+  }
   await new Promise((res) => chrome.storage.local.remove(LOG_KEY, () => res()));
 }
 
@@ -939,6 +954,7 @@ async function pollTaskCompletion(magnetUrl, infohash, timeoutMs) {
   const deadline = Date.now() + timeoutMs;
   let sawDownloading = false;
   let fileId = "";
+  let leftDownloadingList = false; // 任务已离开「下载中」列表（完成/失败/被移除）
   while (Date.now() < deadline) {
     try {
       const { tasks } = await fetchTaskListByStat(12);
@@ -947,28 +963,34 @@ async function pollTaskCompletion(magnetUrl, infohash, timeoutMs) {
         sawDownloading = true;
         if (t.delete_file_id != null && String(t.delete_file_id) !== "") fileId = String(t.delete_file_id);
       } else {
-        break; // 已不在下载中列表
+        leftDownloadingList = true;
+        break; // 已不在下载中列表 → 去「已完成」列表确认（不是超时，用户确认）
       }
     } catch (e) {
       /* 下一轮再试 */
     }
     await sleep(POLL_INTERVAL);
   }
-  if (sawDownloading) {
+  // 只有“到超时仍在下载中列表”才算超时；任务在 30 秒内完成/离开列表时应去查已完成列表
+  if (!leftDownloadingList && sawDownloading) {
     return { ok: false, error: "115下载超时（30秒内未完成）" };
   }
-  try {
-    const { tasks } = await fetchTaskListByStat(11);
-    const t = tasks.find((x) => taskMatches(x, magnetUrl, infohash));
-    if (t) {
-      return {
-        ok: true,
-        fileId: t.delete_file_id != null ? String(t.delete_file_id) : fileId,
-        name: t.name || "",
-      };
+  // 任务已离开下载中列表：查「已完成」列表（若刚好处于列表切换瞬间，短暂重试几次）
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const { tasks } = await fetchTaskListByStat(11);
+      const t = tasks.find((x) => taskMatches(x, magnetUrl, infohash));
+      if (t) {
+        return {
+          ok: true,
+          fileId: t.delete_file_id != null ? String(t.delete_file_id) : fileId,
+          name: t.name || "",
+        };
+      }
+    } catch (e) {
+      /* 下一轮再试 */
     }
-  } catch (e) {
-    /* 落到失败 */
+    if (attempt < 2) await sleep(1000);
   }
   return { ok: false, error: "115下载失败（下载中与已完成任务中均未找到本次任务）" };
 }
@@ -1918,7 +1940,7 @@ async function handleTransferMagnet(msg, sender) {
     );
   }
 
-  // 2) 立即上传图片到「云下载」目录并重命名为标题（不等磁力下载完成；图片不再移动）
+  // 2) 先确保云下载目录 cid（任务轮询与图片上传都要用）
   if (!yunDirCid) {
     try {
       yunDirCid = await getYunDownloadCid();
@@ -1926,6 +1948,28 @@ async function handleTransferMagnet(msg, sender) {
       /* ignore */
     }
   }
+
+  // 3) 转存成功后立即开始下载轮询（stat=12→11）；与图片上传/重命名并行，不等图片处理完
+  const addOk = !!res.ok;
+  const waitComplete = !!msg.waitComplete;
+  let watchPromise = null;
+  let watchResult = null;
+  if (addOk) {
+    notifyTab(tabId, { type: "jobUpdate", ok: true, text: "转存成功，正在等待115下载完成（30秒内）…" });
+    const watchArgs = {
+      tabId,
+      yunDirCid,
+      magnetUrl,
+      magnetName,
+      pageTitle,
+      infohash: taskInfo.infohash,
+      taskName: taskInfo.name,
+    };
+    watchPromise = watchTaskAndRename(watchArgs);
+    if (!waitComplete) watchPromise.catch(() => {}); // 异步，不阻塞响应
+  }
+
+  // 2) 立即上传图片到「云下载」目录并重命名为标题（不等磁力下载完成；图片不再移动）
   let imageUpload = null;
   let imageRename = null;
   if (imageRes.ok && yunDirCid) {
@@ -1958,29 +2002,15 @@ async function handleTransferMagnet(msg, sender) {
     }
   }
 
-  // 3) 转存成功后：用 task_lists 轮询任务状态（stat=12→11）→ 按 delete_file_id 定位并重命名
-  const addOk = !!res.ok;
-  let watchResult = null;
-  if (addOk) {
-    notifyTab(tabId, { type: "jobUpdate", ok: true, text: "转存成功，正在等待115下载完成（30秒内）…" });
-    const watchArgs = {
-      tabId,
-      yunDirCid,
-      magnetUrl,
-      magnetName,
-      pageTitle,
-      infohash: taskInfo.infohash,
-      taskName: taskInfo.name,
-    };
-    if (msg.waitComplete) {
-      // 批量转存：等待全链路（下载完成 → 重命名 → 移动 → 删除旧目录）后返回结果
-      watchResult = await watchTaskAndRename(watchArgs);
-    } else {
-      watchTaskAndRename(watchArgs); // 异步，不阻塞响应
+  // 批量转存（waitComplete）：等下载链路结果（图片处理已与之并行完成）
+  if (addOk && waitComplete) {
+    try {
+      watchResult = await watchPromise;
+    } catch (e) {
+      watchResult = { ok: false, error: e && e.message ? e.message : String(e), stage: "watch" };
     }
   }
 
-  const waitComplete = !!msg.waitComplete;
   const finalOk = addOk && (waitComplete ? !!(watchResult && watchResult.ok) : true);
   const finalError = finalOk
     ? ""
