@@ -1764,6 +1764,35 @@
    *  - javbus 列表：a.movie-box 内第一个 <date>（回退 href 解析，标记插在 .photo-info 前）
    *  - javbus 详情：h3 内的 `.sav-id`
    */
+  /**
+   * javdb 列表卡片的番号信息（用户规范）：
+   *   1) 优先 `.sav-id`（`data-av` 或文本），返回 `{ el, code }`（el 用于插入【已存在】标记）；
+   *   2) 没有 `.sav-id` 的卡片（脚本未注入/懒加载）→ 从 `.video-title` 兜底：
+   *      先取其中 `<strong>` 的文本，否则取 `.video-title` 开头的「字母-数字」番号。
+   * 要求番号同时含字母、数字和连字符（避免把普通单词当番号）。
+   */
+  function javdbCardCodeInfo(card) {
+    if (!card) return null;
+    const sav = card.querySelector(".sav-id");
+    if (sav) {
+      const raw = String(sav.getAttribute("data-av") || sav.textContent || "").trim();
+      const m = raw.match(/^[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*/);
+      if (m) return { el: sav, code: m[0] };
+    }
+    const vt = card.querySelector(".video-title");
+    if (!vt) return null;
+    for (const node of [vt.querySelector("strong"), vt]) {
+      if (!node) continue;
+      const text = String(node.textContent || "").trim();
+      const m = text.match(/^([A-Za-z0-9]+(?:-[A-Za-z0-9]+)*)/);
+      if (!m) continue;
+      const code = m[1];
+      if (!/[A-Za-z]/.test(code) || !/[0-9]/.test(code) || code.indexOf("-") < 0) continue;
+      return { el: node, code };
+    }
+    return null;
+  }
+
   function collectPageSavCodes() {
     const out = [];
     const seen = new Set();
@@ -1777,7 +1806,14 @@
       out.push({ el, code });
     };
     if (isJavdbHost(location.hostname)) {
+      // 列表卡片：优先 .sav-id，没有时用 .video-title 兜底（脚本未注入/懒加载的卡片）
+      for (const card of document.querySelectorAll(".movie-list .item")) {
+        const info = javdbCardCodeInfo(card);
+        if (info && info.el) push(info.el, info.code);
+      }
+      // 列表卡片之外（如详情页 h2）的 .sav-id 仍按原逻辑标记
       for (const el of document.querySelectorAll(".sav-id")) {
+        if (el.closest && el.closest(".movie-list .item")) continue; // 卡片内的已在上面处理
         push(el, el.getAttribute("data-av") || el.textContent || "");
       }
       return out;
@@ -1809,11 +1845,8 @@
     const out = [];
     if (isJavdbHost(location.hostname)) {
       for (const card of document.querySelectorAll(".movie-list .item")) {
-        const sav = card.querySelector(".sav-id");
-        if (!sav) continue;
-        const raw = (sav.getAttribute("data-av") || sav.textContent || "").trim();
-        const code = (raw.split(/\s+/)[0] || "").toUpperCase();
-        if (code) out.push({ card, code });
+        const info = javdbCardCodeInfo(card);
+        if (info && info.code) out.push({ card, code: info.code.toUpperCase() });
       }
       return out;
     }
