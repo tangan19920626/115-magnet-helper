@@ -3341,11 +3341,20 @@
       }
       const why = (res && res.error_msg) || "未知错误";
       const addFailed = !res || res.addOk !== true;
+      const cleanNote =
+        res && res.imageCleanup
+          ? "，图片清理=" +
+            (res.imageCleanup.ok
+              ? "已删除"
+              : res.imageCleanup.skipped
+                ? "未定位到上传图片"
+                : "失败：" + (res.imageCleanup.error_msg || "未知"))
+          : "";
       await sendMessage({
         type: "logEvent",
         msg:
           "批量转存 " + tag + "：" + kind + " " + (i + 1) + "/" + candList.length + " 失败（阶段=" +
-          ((res && res.stage) || "?") + "，" + why + "），磁力=" + (cand.name || cand.url),
+          ((res && res.stage) || "?") + "，" + why + cleanNote + "），磁力=" + (cand.name || cand.url),
       }).catch(() => {});
       if (!addFailed) {
         // 任务已添加成功、后续环节失败：不再尝试其它磁力（避免重复任务/文件）

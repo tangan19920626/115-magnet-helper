@@ -1056,7 +1056,16 @@ async function renameFileById(yunDirCid, fileId, pageTitle, magnetName, tabId) {
       ok: del.ok,
       text: del.ok ? "已删除空的下载目录：" + target.n : "删除下载目录失败：" + del.error_msg,
     });
-    if (!del.ok) return { ok: false, error: "删除下载目录失败：" + del.error_msg, stage: "delete-dir" };
+    if (!del.ok) {
+      // 视频已重命名并移入云下载目录（转存已成功），仅旧下载目录没删掉 → 仍按成功处理、保留图片（用户确认）
+      await appendLog("info", "删除旧下载目录失败不影响转存成功（视频已在云下载目录），保留图片");
+      return {
+        ok: true,
+        stage: "done",
+        name: pageTitle || magnetName || "",
+        warning: "删除旧下载目录失败：" + del.error_msg,
+      };
+    }
     return { ok: true, stage: "done", name: pageTitle || magnetName || "" };
   }
   // 文件：直接重命名（已在云下载目录，无需移动）
@@ -1860,6 +1869,59 @@ async function list115SubDirs(cid) {
 
 /* ================= 消息处理 ================= */
 
+/**
+ * 失败清理（用户规范）：删除本次转存尝试上传到「云下载」目录的图片。
+ * 只在本次尝试最终失败时调用；按本次上传的 fid 删除（上传响应 file_id / 重命名确认 fid），
+ * 找不到时用上传前 beforeIds 快照列目录找“新增文件”兜底。
+ * 返回 { ok, fid?, skipped?, error_msg? } 或 null（无图可删）。
+ */
+async function cleanupFailedAttemptImage({ yunDirCid, imageUpload, imageRename, beforeIds, imageName }) {
+  try {
+    if (!imageUpload || !imageUpload.ok) return null;
+    if (!yunDirCid) return null;
+    let fid = (imageRename && imageRename.fid) || imageUpload.fileId || "";
+    if (!fid) {
+      try {
+        const items = await listFiles(yunDirCid);
+        const upName = String(imageName || imageUpload.name || "");
+        const ext = (upName.match(/(\.[^.\\/]+)$/) || [])[1] || "";
+        const base = upName.replace(/\.[^.\\/]+$/, "");
+        let hit = null;
+        if (beforeIds && beforeIds.size) {
+          hit = items.find(
+            (it) =>
+              !it.isDir &&
+              !beforeIds.has(it.fid) &&
+              (!ext || String(it.n || "").toLowerCase().endsWith(ext.toLowerCase()))
+          );
+        }
+        if (!hit && base) {
+          hit = items.find(
+            (it) => !it.isDir && String(it.n || "").toLowerCase().indexOf(base.toLowerCase()) === 0
+          );
+        }
+        if (hit) fid = String(hit.fid);
+      } catch (e) {
+        /* ignore */
+      }
+    }
+    if (!fid) {
+      await appendLog("error", "转存失败，但未能定位本次上传的图片（无 fid），未删除");
+      return { ok: false, skipped: true, error_msg: "未能定位本次上传的图片" };
+    }
+    const del = await deleteFiles(yunDirCid, [fid]);
+    await appendLog(
+      del.ok ? "ok" : "error",
+      "转存失败，删除本次上传的图片：" + (del.ok ? "已移除" : "失败：" + del.error_msg) + "（fid=" + fid + "）"
+    );
+    return { ok: del.ok, fid, error_msg: del.error_msg };
+  } catch (e) {
+    const msg = e && e.message ? e.message : String(e);
+    await appendLog("error", "转存失败，删除本次上传的图片异常：" + msg);
+    return { ok: false, error_msg: msg };
+  }
+}
+
 async function handleTransferMagnet(msg, sender) {
   const tabId = sender.tab && sender.tab.id;
   const magnetUrl = String(msg.url || "");
@@ -1972,12 +2034,16 @@ async function handleTransferMagnet(msg, sender) {
   // 2) 立即上传图片到「云下载」目录并重命名为标题（不等磁力下载完成；图片不再移动）
   let imageUpload = null;
   let imageRename = null;
-  if (imageRes.ok && yunDirCid) {
-    // 上传前记录目录已有文件 id，供重命名时按「新增文件」兜底匹配
-    let beforeIds = new Set();
+  const imageBeforeIds = new Set();
+  if (!addOk) {
+    await appendLog("info", "任务添加失败，跳过图片上传/重命名（无需清理图片）");
+  }
+  // 添加任务失败（未创建任务）时不上传图片，避免无用上传/清理（用户确认）
+  if (addOk && imageRes.ok && yunDirCid) {
+    // 上传前记录目录已有文件 id，供重命名/失败清理时按「新增文件」兜底匹配
     try {
       const beforeItems = await listFiles(yunDirCid);
-      beforeIds = new Set(beforeItems.map((it) => it.fid));
+      for (const it of beforeItems) imageBeforeIds.add(it.fid);
     } catch (e) {
       /* ignore */
     }
@@ -1993,7 +2059,7 @@ async function handleTransferMagnet(msg, sender) {
     if (imageUpload.ok) {
       imageRename = await renameImageInDir(yunDirCid, msg.imageName, pageTitle, {
         fileId: imageUpload.fileId || "",
-        beforeIds,
+        beforeIds: imageBeforeIds,
       });
       await appendLog(
         imageRename.ok ? "ok" : "error",
@@ -2017,6 +2083,29 @@ async function handleTransferMagnet(msg, sender) {
     : addOk
       ? (watchResult && watchResult.error) || "下载/重命名处理失败"
       : res.error_msg || "转存失败";
+  // 失败清理（用户规范）：本次尝试最终失败（下载超时/下载失败未找到任务/重命名失败/移动失败等）
+  // → 删除本次上传到云下载目录的图片；手动单次转存（watch 异步）也在失败后删除（用户确认）。
+  // 仅“旧下载目录删除失败”算成功（renameFileById 返回 ok=true）→ 保留图片。
+  let imageCleanup = null;
+  if (addOk && imageUpload && imageUpload.ok) {
+    const cleanup = () =>
+      cleanupFailedAttemptImage({
+        yunDirCid,
+        imageUpload,
+        imageRename,
+        beforeIds: imageBeforeIds,
+        imageName: msg.imageName,
+      });
+    if (waitComplete) {
+      if (!finalOk) imageCleanup = await cleanup();
+    } else if (watchPromise) {
+      watchPromise
+        .then((wr) => {
+          if (!wr || !wr.ok) return cleanup();
+        })
+        .catch(() => {});
+    }
+  }
   return {
     ...res,
     ok: finalOk,
@@ -2026,6 +2115,7 @@ async function handleTransferMagnet(msg, sender) {
     imageDownload: imageRes,
     imageUpload,
     imageRename,
+    imageCleanup,
     watchResult,
     waitComplete,
   };
