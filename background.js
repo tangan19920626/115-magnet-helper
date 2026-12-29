@@ -24,6 +24,7 @@ let cookieFetchedAt = 0;            // 缓存时间戳
 
 const LOG_KEY = "m115Log";          // 工作日志持久化 key
 const LOG_MAX = 500;                // 日志最大条数（超出丢弃最旧）
+const batchNotifyTabs = new Map();  // 桌面通知 id → 标签页 id（点击通知时聚焦该标签页）
 
 const COMPLETE_TIMEOUT = 30 * 1000; // 检测云下载目录新增条目的轮询超时：30 秒（超时视为下载失败）
 const POLL_INTERVAL = 2000;         // 轮询间隔：2 秒
@@ -2279,6 +2280,37 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
 
+  // 内容脚本请求：批量转存结束后的桌面通知（点击通知可聚焦原标签页）
+  if (msg.type === "notifyBatchDone") {
+    try {
+      const title = String(msg.title || "批量转存完成");
+      const message = String(msg.message || "");
+      const tabId = msg.tabId != null ? Number(msg.tabId) : null;
+      const id = "m115-batch-" + Date.now() + "-" + Math.floor(Math.random() * 1000);
+      if (tabId) batchNotifyTabs.set(id, tabId);
+      chrome.notifications.create(
+        id,
+        {
+          type: "basic",
+          iconUrl: chrome.runtime.getURL("icon128.png"),
+          title,
+          message,
+          priority: 2,
+          requireInteraction: true, // 保持显示直到用户处理/关闭，避免一闪而过（Windows 有效；macOS 按系统行为）
+        },
+        (nid) => {
+          const err = chrome.runtime.lastError;
+          if (err && tabId) batchNotifyTabs.delete(id);
+          appendLog(err ? "error" : "ok", "桌面通知" + (err ? "失败：" + err.message : "已发送：" + title));
+          sendResponse({ ok: !err, id: nid || id, error: err ? err.message : "" });
+        }
+      );
+    } catch (e) {
+      sendResponse({ ok: false, error: String(e && e.message ? e.message : e) });
+    }
+    return true;
+  }
+
   // 内容脚本请求短评 HTML 失败时的后台兜底（CSP/CORS 场景），如 /reviews/lastest
   if (msg.type === "fetchHtml") {
     fetchHtmlForContent(String(msg.url || ""))
@@ -2318,6 +2350,38 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
 });
+
+// 桌面通知：点击 → 关闭通知并聚焦原标签页；关闭 → 清理映射
+try {
+  chrome.notifications.onClicked.addListener((id) => {
+    try {
+      chrome.notifications.clear(id);
+    } catch (e) {
+      /* ignore */
+    }
+    const tabId = batchNotifyTabs.get(id);
+    batchNotifyTabs.delete(id);
+    if (!tabId) return;
+    try {
+      chrome.tabs.get(tabId, (tab) => {
+        if (chrome.runtime.lastError || !tab) return;
+        try {
+          chrome.tabs.update(tabId, { active: true });
+          if (tab.windowId != null) chrome.windows.update(tab.windowId, { focused: true });
+        } catch (e) {
+          /* ignore */
+        }
+      });
+    } catch (e) {
+      /* ignore */
+    }
+  });
+  chrome.notifications.onClosed.addListener((id) => {
+    batchNotifyTabs.delete(id);
+  });
+} catch (e) {
+  /* ignore */
+}
 
 /* ================= 启动清理 ================= */
 

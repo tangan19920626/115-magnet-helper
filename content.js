@@ -1389,6 +1389,9 @@
   /* ================= 批量转存（一键转存当前页未收录影片）状态 ================= */
   let batchRunning = false;
   let batchOnlyLtx = true; // 「只转存 LTX」选项（默认勾选；粘性保存 m115BatchOnlyLtx）
+  let batchSound = true; // 「完成提示音」选项（默认开；存 m115BatchSound）
+  let batchNotify = true; // 「完成桌面通知」选项（默认开；存 m115BatchNotify）
+  let batchVolume = 60; // 提示音音量（10~100，默认 60；存 m115BatchVolume）
   // 批量转存的预取缓存：code → Promise（下一部的详情+评论在当前影片等待 115 时提前加载）
   const batchPrefetch = new Map();
   let myTabId = null; // 当前标签页 id（向后台查询；用于识别“同标签页刷新后的旧锁”）
@@ -2237,6 +2240,19 @@
         batchOnlyLtx = changes.m115BatchOnlyLtx.newValue === false ? false : true;
         if (activeTab === "dir") renderDirView();
       }
+      if (changes.m115BatchSound) {
+        batchSound = changes.m115BatchSound.newValue === false ? false : true;
+        if (activeTab === "dir") renderDirView();
+      }
+      if (changes.m115BatchNotify) {
+        batchNotify = changes.m115BatchNotify.newValue === false ? false : true;
+        if (activeTab === "dir") renderDirView();
+      }
+      if (changes.m115BatchVolume) {
+        const v = Number(changes.m115BatchVolume.newValue);
+        if (v >= 10 && v <= 100) batchVolume = v;
+        if (activeTab === "dir") renderDirView();
+      }
       if (changes[HIDE_MODE_STORE] || changes[HIDE_MODE_STORE_LEGACY]) {
         const nv = changes[HIDE_MODE_STORE] ? changes[HIDE_MODE_STORE].newValue : undefined;
         if (nv === "none" || nv === "hide" || nv === "only") hideMode = nv;
@@ -2626,6 +2642,101 @@
         ltxLabel.appendChild(ltxChk);
         ltxLabel.appendChild(document.createTextNode(" 只转存 LTX"));
         batchBox.appendChild(ltxLabel);
+        // 完成提示音（默认开，可关闭）
+        const soundLabel = h("label", {
+          class: "m115-batch-ltx",
+          title: "批量转存结束（非手动停止）时播放提示音",
+        });
+        const soundChk = document.createElement("input");
+        soundChk.type = "checkbox";
+        soundChk.checked = batchSound !== false;
+        soundChk.addEventListener("change", () => {
+          batchSound = !!soundChk.checked;
+          try {
+            chrome.storage.local.set({ m115BatchSound: batchSound });
+          } catch (e) {
+            /* ignore */
+          }
+          renderDirView();
+        });
+        soundLabel.appendChild(soundChk);
+        soundLabel.appendChild(document.createTextNode(" 完成提示音"));
+        batchBox.appendChild(soundLabel);
+        // 提示音音量（10~100%，默认 60；调整后自动试听）
+        const volWrap = h("label", { class: "m115-batch-ltx", title: "提示音音量（调整后自动试听）" });
+        volWrap.appendChild(document.createTextNode("音量 "));
+        const volInput = document.createElement("input");
+        volInput.type = "range";
+        volInput.min = "10";
+        volInput.max = "100";
+        volInput.step = "10";
+        volInput.value = String(Math.max(10, Math.min(100, Number(batchVolume) || 60)));
+        volInput.style.width = "72px";
+        volInput.style.margin = "0 4px";
+        const volText = document.createElement("span");
+        volText.textContent = volInput.value + "%";
+        volText.style.fontSize = "11px";
+        volText.style.color = "#86909c";
+        volInput.addEventListener("input", () => {
+          volText.textContent = volInput.value + "%";
+        });
+        volInput.addEventListener("change", () => {
+          batchVolume = Math.max(10, Math.min(100, Number(volInput.value) || 60));
+          try {
+            chrome.storage.local.set({ m115BatchVolume: batchVolume });
+          } catch (e) {
+            /* ignore */
+          }
+          playBatchDoneSound(true);
+        });
+        volWrap.appendChild(volInput);
+        volWrap.appendChild(volText);
+        batchBox.appendChild(volWrap);
+        // 试听
+        const testSoundBtn = h("button", { class: "m115-dir-btn", text: "试听" });
+        testSoundBtn.title = "试听完成提示音（使用当前音量）";
+        testSoundBtn.addEventListener("click", () => playBatchDoneSound(true));
+        batchBox.appendChild(testSoundBtn);
+        // 完成桌面通知（默认开，可关闭）
+        const notifyLabel = h("label", {
+          class: "m115-batch-ltx",
+          title: "批量转存结束时发送桌面通知（点击通知回到本页）",
+        });
+        const notifyChk = document.createElement("input");
+        notifyChk.type = "checkbox";
+        notifyChk.checked = batchNotify !== false;
+        notifyChk.addEventListener("change", () => {
+          batchNotify = !!notifyChk.checked;
+          try {
+            chrome.storage.local.set({ m115BatchNotify: batchNotify });
+          } catch (e) {
+            /* ignore */
+          }
+          renderDirView();
+        });
+        notifyLabel.appendChild(notifyChk);
+        notifyLabel.appendChild(document.createTextNode(" 完成桌面通知"));
+        batchBox.appendChild(notifyLabel);
+        // 测试通知
+        const testNotifyBtn = h("button", { class: "m115-dir-btn", text: "测试通知" });
+        testNotifyBtn.title = "发送一条测试桌面通知（验证系统通知是否可用）";
+        testNotifyBtn.addEventListener("click", async () => {
+          try {
+            if (myTabId == null) {
+              const t = await sendMessage({ type: "getTabId" });
+              if (t && t.tabId != null) myTabId = t.tabId;
+            }
+          } catch (e) {
+            /* ignore */
+          }
+          sendMessage({
+            type: "notifyBatchDone",
+            title: "通知测试",
+            message: "如果你看到这条通知，说明桌面通知可用。",
+            tabId: myTabId,
+          }).catch(() => {});
+        });
+        batchBox.appendChild(testNotifyBtn);
       }
       info.appendChild(batchBox);
     }
@@ -2907,6 +3018,68 @@
   // javdb 请求最小间隔（毫秒）：默认 2~3 秒随机；遇限流/拦截冷却后自适应增大（最多约 8~9 秒），避免连续触发限流
   let batchJavdbMinGap = 2000;
   const politeDelay = () => sleepMs(batchJavdbMinGap + Math.floor(Math.random() * 1000));
+
+  // 批量完成提示音：Web Audio 合成两声短音（无音频文件、无网络请求）。
+  // AudioContext 在用户点击「一键转存」时（用户手势）创建/恢复，避免结束时被自动播放策略拦截。
+  let batchAudioCtx = null;
+  function ensureBatchAudio() {
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return null;
+      if (!batchAudioCtx || batchAudioCtx.state === "closed") batchAudioCtx = new AC();
+      if (batchAudioCtx.state === "suspended") batchAudioCtx.resume().catch(() => {});
+      return batchAudioCtx;
+    } catch (e) {
+      return null;
+    }
+  }
+  /**
+   * 播放完成提示音（force=true 用于「试听」按钮/拖动音量后试听，忽略开关状态）。
+   * 音量：master = 音量% × 0.7；三声混合（440 正弦垫音 + 880 正弦 + 1175 三角波），听感比单正弦更响。
+   */
+  function playBatchDoneSound(force) {
+    if (!force && !batchSound) return;
+    let ctx = null;
+    try {
+      ctx = ensureBatchAudio();
+      if (!ctx) return;
+      if (ctx.state === "suspended") ctx.resume().catch(() => {});
+      const volPct = Math.max(10, Math.min(100, Number(batchVolume) || 60));
+      const master = ctx.createGain();
+      master.gain.value = (volPct / 100) * 0.7; // 100% → 0.7，默认 60% → 0.42
+      master.connect(ctx.destination);
+      const t0 = ctx.currentTime + 0.03;
+      const tone = (freq, start, dur, rel, wave) => {
+        const osc = ctx.createOscillator();
+        const g = ctx.createGain();
+        osc.type = wave || "sine";
+        osc.frequency.value = freq;
+        g.gain.setValueAtTime(0.0001, start);
+        g.gain.exponentialRampToValueAtTime(rel, start + 0.012);
+        g.gain.exponentialRampToValueAtTime(0.0001, start + dur);
+        osc.connect(g);
+        g.connect(master);
+        osc.start(start);
+        osc.stop(start + dur + 0.02);
+      };
+      tone(440, t0, 0.18, 0.22, "sine");
+      tone(880, t0, 0.15, 0.55, "sine");
+      tone(1175, t0 + 0.16, 0.22, 0.5, "triangle");
+    } catch (e) {
+      /* ignore */
+    }
+    // 播放结束后关闭本次创建的 AudioContext（避免长期占用；下次开始时重新创建）
+    setTimeout(() => {
+      try {
+        if (ctx && batchAudioCtx === ctx) {
+          ctx.close();
+          batchAudioCtx = null;
+        }
+      } catch (e) {
+        /* ignore */
+      }
+    }, 1400);
+  }
 
   /** 当前页「未收录」（番号不在目录匹配集合中）的影片列表 */
   function getBatchPendingMovies() {
@@ -3388,6 +3561,8 @@
       showToast("当前页没有未收录影片", "info");
       return;
     }
+    // 用户手势内先创建/恢复 AudioContext（提示音；避免结束时被自动播放策略拦截）
+    if (batchSound) ensureBatchAudio();
     // 跨标签页互斥锁（带心跳与归属；心跳 60 秒未更新视为失效；同标签页刷新后的旧锁可直接接管）
     const LOCK_TTL = 60 * 1000;
     const writeLock = () => {
@@ -3543,6 +3718,18 @@
       if (activeTab === "dir") renderDirView();
     }
     showToast(summary, batchState.success > 0 ? "success" : "info");
+    // 批量转存结束提醒（用户确认）：提示音 + 桌面通知；用户手动「停止」时不提醒
+    if (batchState.abortReason !== "用户停止") {
+      if (batchSound) playBatchDoneSound();
+      if (batchNotify) {
+        sendMessage({
+          type: "notifyBatchDone",
+          title: batchState.abortReason ? "批量转存已中止" : "批量转存完成",
+          message: summary,
+          tabId: myTabId,
+        }).catch(() => {});
+      }
+    }
     // 完成后自动刷新目录并重新匹配（用户确认）
     try {
       await runDirMatch({ force: true });
@@ -4130,6 +4317,17 @@
   try {
     chrome.storage.local.get("m115BatchOnlyLtx", (o) => {
       batchOnlyLtx = o && o.m115BatchOnlyLtx === false ? false : true;
+      if (activeTab === "dir") renderDirView();
+    });
+  } catch (e) {
+    /* ignore */
+  }
+  try {
+    chrome.storage.local.get(["m115BatchSound", "m115BatchNotify", "m115BatchVolume"], (o) => {
+      batchSound = o && o.m115BatchSound === false ? false : true;
+      batchNotify = o && o.m115BatchNotify === false ? false : true;
+      const v = Number(o && o.m115BatchVolume);
+      if (v >= 10 && v <= 100) batchVolume = v;
       if (activeTab === "dir") renderDirView();
     });
   } catch (e) {

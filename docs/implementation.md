@@ -170,6 +170,27 @@
 - 某番号没有在所选目录的副本 → 跳过该番号；
 - 删除进回收站，可恢复。
 
+## 完成提醒（提示音 + 桌面通知）
+
+- 触发：批量转存**结束**时（正常结束 / 有失败 / 被限流中止）；用户手动点「停止」**不提醒**；
+- 两个开关（默认均开启，记住选择）：
+  - 「完成提示音」→ `m115BatchSound`；
+  - 「完成桌面通知」→ `m115BatchNotify`；
+- **音量**：滑块 10~100%（默认 60%，`m115BatchVolume`）；调整后自动试听；旁边有「试听」按钮（忽略开关状态，用当前音量播放）；
+- **提示音**（`playBatchDoneSound(force)`）：
+  - Web Audio 合成三声混合：440Hz 正弦垫音（0.18s）+ 880Hz 正弦（0.15s）+ 1175Hz 三角波（0.16s 起 0.22s）；总长约 0.4 秒；
+  - 主增益 `master = 音量% × 0.7`（默认 60% → 0.42），各音带 12ms 淡入 / 指数淡出——无音频文件、无网络请求；
+  - `AudioContext` 在用户点击「一键转存」时（用户手势）`ensureBatchAudio()` 创建/恢复，避免结束播放被自动播放策略拦截；播放后约 1.4 秒关闭该 context；
+  - 同一结局用同一个音；页面被静音/系统静音时无声（浏览器行为）；Chrome 会混合多个标签页的声音，所以别的页面在放音不影响本提示音；
+- **桌面通知**（消息 `notifyBatchDone {title, message, tabId}`）：
+  - 后台 `chrome.notifications.create`（`type: "basic"`，`iconUrl = chrome.runtime.getURL("icon128.png")`，`priority: 2`，`requireInteraction: true` 保持显示直到处理/关闭）；
+  - 标题：正常结束「批量转存完成」/ 中止「批量转存已中止」，内容为结束汇总（总数/成功/失败/耗时/中止原因）；
+  - 点击通知 → 关闭通知并聚焦原标签页（`chrome.tabs.update(active)` + `chrome.windows.update(focused)`）；
+  - 需要 manifest 权限 `notifications`（已加入）；`icon128.png` 新增为扩展图标与通知图标；
+  - 「测试通知」按钮可发一条测试通知（验证系统通知是否可用）；
+  - 发送结果写入工作日志（`桌面通知已发送/失败`）；
+  - 注意：日志「已发送」只表示扩展创建通知成功；若系统未见通知，需检查系统/Chrome 通知权限（macOS：系统设置 → 通知 → Google Chrome 允许、关闭专注模式；Windows：通知与专注助手）。
+
 ## 日志视图
 
 - 后台 `appendLog(level, msg)`：
@@ -201,6 +222,9 @@
 | `m115FabPos` | 悬浮按钮位置 `{left, top}` |
 | `m115Log` | 工作日志（最多 500 条） |
 | `m115BatchOnlyLtx` | 「只转存 LTX」选项（默认 true） |
+| `m115BatchSound` | 「完成提示音」选项（默认 true） |
+| `m115BatchNotify` | 「完成桌面通知」选项（默认 true） |
+| `m115BatchVolume` | 提示音音量 10~100（默认 60） |
 | `m115BatchRunning` | 批量转存互斥锁 `{at, session, tabId}` |
 | `m115MatchDirs` | 已选目录数组（旧 `m115MatchDir` 迁移） |
 | `m115HideMode` | 三态隐藏规则 `none` / `hide` / `only`（旧 `m115HideExisting` 迁移） |
@@ -224,6 +248,7 @@
 | `getLog` / `clearLog` | 读/清日志 |
 | `logEvent` | 内容脚本写日志（`[页面]` 前缀） |
 | `getTabId` / `isTabAlive` | 批量转存锁归属 / 标签页存活检查 |
+| `notifyBatchDone` | 批量转存结束的桌面通知 |
 
 后台 → 内容脚本：`jobUpdate`（转存进度通知）、`dirProgress`（递归遍历进度）。
 
