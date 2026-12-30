@@ -90,10 +90,11 @@
    - 排序：日期降序（无日期最后）、同日期按大小降序；
 5. 逐个候选：`transferBatchMagnet` → 内容侧先尝试取封面字节（javdb 不注入 Referer）→ 消息 `transferMagnet {url, magnetName, pageTitle, imageUrl, imageName, referer, imageBytes, waitComplete: true}`；
 6. 结果处理：
-   - 成功（全链路）→ 结束本片；
+   - 成功（全链路：添加任务 + 下载链路成功 + **图片获取/上传/重命名均成功**）→ 结束本片；
    - **添加阶段失败**（`res.addOk !== true`）→ 尝试下一个候选；
-   - **任务已创建但后续失败** → 不再换候选（避免重复任务/文件）；
-7. 每部写日志（尝试的磁力、阶段、失败原因、图片清理结果），结束写汇总（总数/成功/失败/跳过/耗时/中止原因）。
+   - **任务已创建但后续失败**（含图片环节失败）→ 不再换候选（避免重复任务/文件），并做失败清理；
+   - 图片环节失败视为失败，会删除已下载并重命名的影片文件（见 [失败清理](#失败清理图片用户规范)）；
+7. 每部写日志（尝试的磁力、阶段、失败原因、清理结果），结束写汇总（总数/成功/失败/跳过/耗时/中止原因）。
 
 ### 预取下一部（提速）
 - `loadMovieData(movie, tag)`：详情页 fetch + `DOMParser` + 标题/封面 + 磁力（含评论）；
@@ -109,8 +110,10 @@
 5. 图片上传/重命名：**仅 `addOk` 为真时执行**（添加失败不上传图片）；
 6. 批量（`waitComplete`）：`await watchPromise` 得完整结果；手动单次转存：不等（异步）；
 7. 最终结果：
-   - `finalOk = addOk && (waitComplete ? watchResult.ok : true)`；
-   - 返回 `{ok, addOk, stage, error_msg, imageDownload, imageUpload, imageRename, imageCleanup, watchResult, waitComplete}`；
+   - `imageOk = imageRes.ok && imageUpload.ok && imageRename.ok`（图片获取/上传/重命名均成功；用户规范：任一失败也算失败）；
+   - `finalOk = addOk && (waitComplete ? watchResult.ok : true) && imageOk`；
+   - 返回 `{ok, addOk, stage, error_msg, imageDownload, imageUpload, imageRename, imageCleanup, videoCleanup, watchResult, waitComplete}`；
+   - `stage`：`add`（添加失败）/ `watch`（下载链路）/ `image`（图片环节失败）；
    - 失败时 `abort` 相关字段由内容脚本按 `stage`/`addOk` 判断。
 
 ### 下载等待与后续（`watchTaskAndRename` / `renameFileById`）
@@ -122,14 +125,18 @@
 - 记录 `最终结果`：成功 / 失败（超时 / 未找到任务 / 重命名失败 / 移动失败等）。
 
 ### 失败清理图片（用户规范）
-- 触发：本次尝试最终失败（`waitComplete && !finalOk`，或手动单次转存 watch 失败）；
-- 删除对象：**本次上传**到云下载目录的图片：
-  - fid：`imageRename.fid` → `imageUpload.fileId` → 都没有则用上传前 `beforeIds` 快照列目录找「新增且扩展名匹配」的文件；
-  - `deleteFiles(云下载cid, [fid])`（进回收站）；找不到则日志「未能定位本次上传的图片」，不阻塞；
-- 添加阶段失败：不上传图片 → 无需清理；
-- 仅「删除旧下载目录失败」不算失败 → 保留图片；
-- 日志：`转存失败，删除本次上传的图片：已移除（fid=…）` / `失败：…`；
-- 批量失败日志带 `图片清理=已删除 / 未定位到上传图片 / 失败：…`。
+- 触发：本次尝试最终失败（`waitComplete && !finalOk`、或手动单次转存 watch 结束后最终失败）；
+  包括：下载超时 / 下载中与已完成任务中均未找到任务 / 重命名失败 / 移动失败 / **图片获取·上传·重命名失败**；
+- 删除对象：
+  1. **已下载并重命名/移动到云下载目录的影片文件**（仅当下载链路成功、能拿到其 fid 时；fid/pid 来自 `renameFileById` 返回值）；
+  2. **本次上传**到云下载目录的图片（若已上传）：
+     - fid：`imageRename.fid` → `imageUpload.fileId` → 都没有则用上传前 `beforeIds` 快照列目录找「新增且扩展名匹配」的文件；
+  - 影片与图片通常在云下载目录（同一 pid）→ `cleanupFailedAttemptFiles` 合并为**一次** `rb/delete`（尽量少请求）；找不到图片 fid 则日志「未能定位本次上传的图片」，不阻塞；
+- 添加阶段失败：不上传图片、无下载产物 → 无需清理；
+- 仅「删除旧下载目录失败」不算失败（`renameFileById` 返回 `ok:true`）→ 不清理；
+- 手动单次转存：返回结果 `ok` 也包含图片是否成功；watch 异步结束后若最终失败（影片或图片）同样清理；
+- 日志：`转存失败，删除本次上传的图片：已移除（fid=…）`、`转存失败，删除已下载并重命名的影片文件：已移除（fid=…）` / `失败：…`；
+- 批量失败日志带 `清理=图片已删除+影片已删除`（或未定位/失败原因）。
 
 ### 限流与节奏
 - javdb 请求间隔：默认 2~3 秒随机（`politeDelay`）；

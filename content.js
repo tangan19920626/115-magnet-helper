@@ -3514,15 +3514,21 @@
       }
       const why = (res && res.error_msg) || "未知错误";
       const addFailed = !res || res.addOk !== true;
-      const cleanNote =
-        res && res.imageCleanup
-          ? "，图片清理=" +
+      const cleanParts = [];
+      if (res && res.imageCleanup) {
+        cleanParts.push(
+          "图片" +
             (res.imageCleanup.ok
               ? "已删除"
               : res.imageCleanup.skipped
                 ? "未定位到上传图片"
-                : "失败：" + (res.imageCleanup.error_msg || "未知"))
-          : "";
+                : "删除失败：" + (res.imageCleanup.error_msg || "未知"))
+        );
+      }
+      if (res && res.videoCleanup) {
+        cleanParts.push("影片" + (res.videoCleanup.ok ? "已删除" : "删除失败：" + (res.videoCleanup.error_msg || "未知")));
+      }
+      const cleanNote = cleanParts.length ? "，清理=" + cleanParts.join("+") : "";
       await sendMessage({
         type: "logEvent",
         msg:

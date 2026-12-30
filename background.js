@@ -1064,10 +1064,18 @@ async function renameFileById(yunDirCid, fileId, pageTitle, magnetName, tabId) {
         ok: true,
         stage: "done",
         name: pageTitle || magnetName || "",
+        fid: String(r.fid),
+        pid: String(yunDirCid),
         warning: "删除旧下载目录失败：" + del.error_msg,
       };
     }
-    return { ok: true, stage: "done", name: pageTitle || magnetName || "" };
+    return {
+      ok: true,
+      stage: "done",
+      name: pageTitle || magnetName || "",
+      fid: String(r.fid),
+      pid: String(yunDirCid),
+    };
   }
   // 文件：直接重命名（已在云下载目录，无需移动）
   const newName = withOriginalExtension(sanitizeFileName(pageTitle || magnetName || "未命名"), target.n);
@@ -1080,7 +1088,13 @@ async function renameFileById(yunDirCid, fileId, pageTitle, magnetName, tabId) {
   if (res.ok) {
     await appendLog("ok", "重命名成功：" + target.n + " → " + newName);
     notifyTab(tabId, { type: "jobUpdate", ok: true, text: "已将下载文件重命名为：" + newName });
-    return { ok: true, stage: "done", name: newName };
+    return {
+      ok: true,
+      stage: "done",
+      name: newName,
+      fid: String(target.fid),
+      pid: String(target.cid || yunDirCid),
+    };
   }
   await appendLog("error", "重命名失败：" + res.error_msg);
   notifyTab(tabId, { type: "jobUpdate", ok: false, text: "重命名失败：" + res.error_msg });
@@ -1871,55 +1885,90 @@ async function list115SubDirs(cid) {
 /* ================= 消息处理 ================= */
 
 /**
- * 失败清理（用户规范）：删除本次转存尝试上传到「云下载」目录的图片。
- * 只在本次尝试最终失败时调用；按本次上传的 fid 删除（上传响应 file_id / 重命名确认 fid），
- * 找不到时用上传前 beforeIds 快照列目录找“新增文件”兜底。
- * 返回 { ok, fid?, skipped?, error_msg? } 或 null（无图可删）。
+ * 失败清理（用户规范）：本次转存尝试最终失败时，删除：
+ *  - 已下载并重命名/移动到云下载目录的**影片文件**（仅当下载链路成功、能拿到其 fid 时）；
+ *  - 本次上传到云下载目录的**图片**（若已上传）。
+ * 影片/图片通常都在云下载目录（同一 pid），合并为一次 rb/delete（尽量少请求）；
+ * 找不到图片 fid 时用上传前 beforeIds 快照列目录找“新增文件”兜底。
+ * 返回 { image?: {ok,fid,error_msg}, video?: {ok,fid,error_msg} } 或 null（无可清理）。
  */
-async function cleanupFailedAttemptImage({ yunDirCid, imageUpload, imageRename, beforeIds, imageName }) {
+async function cleanupFailedAttemptFiles({ yunDirCid, videoFid, videoPid, imageUpload, imageRename, beforeIds, imageName }) {
+  const result = { image: null, video: null };
   try {
-    if (!imageUpload || !imageUpload.ok) return null;
-    if (!yunDirCid) return null;
-    let fid = (imageRename && imageRename.fid) || imageUpload.fileId || "";
-    if (!fid) {
-      try {
-        const items = await listFiles(yunDirCid);
-        const upName = String(imageName || imageUpload.name || "");
-        const ext = (upName.match(/(\.[^.\\/]+)$/) || [])[1] || "";
-        const base = upName.replace(/\.[^.\\/]+$/, "");
-        let hit = null;
-        if (beforeIds && beforeIds.size) {
-          hit = items.find(
-            (it) =>
-              !it.isDir &&
-              !beforeIds.has(it.fid) &&
-              (!ext || String(it.n || "").toLowerCase().endsWith(ext.toLowerCase()))
-          );
+    const entries = [];
+    // 1) 已下载并重命名的影片文件（下载链路成功时才有）
+    const vfid = String(videoFid || "").trim();
+    if (vfid && (yunDirCid || videoPid)) {
+      entries.push({ fid: vfid, pid: String(videoPid || yunDirCid), kind: "video" });
+    }
+    // 2) 本次上传的图片（若已上传）
+    if (imageUpload && imageUpload.ok && yunDirCid) {
+      let fid = (imageRename && imageRename.fid) || imageUpload.fileId || "";
+      if (!fid) {
+        try {
+          const items = await listFiles(yunDirCid);
+          const upName = String(imageName || imageUpload.name || "");
+          const ext = (upName.match(/(\.[^.\\/]+)$/) || [])[1] || "";
+          const base = upName.replace(/\.[^.\\/]+$/, "");
+          let hit = null;
+          if (beforeIds && beforeIds.size) {
+            hit = items.find(
+              (it) =>
+                !it.isDir &&
+                !beforeIds.has(it.fid) &&
+                (!ext || String(it.n || "").toLowerCase().endsWith(ext.toLowerCase()))
+            );
+          }
+          if (!hit && base) {
+            hit = items.find(
+              (it) => !it.isDir && String(it.n || "").toLowerCase().indexOf(base.toLowerCase()) === 0
+            );
+          }
+          if (hit) fid = String(hit.fid);
+        } catch (e) {
+          /* ignore */
         }
-        if (!hit && base) {
-          hit = items.find(
-            (it) => !it.isDir && String(it.n || "").toLowerCase().indexOf(base.toLowerCase()) === 0
-          );
-        }
-        if (hit) fid = String(hit.fid);
-      } catch (e) {
-        /* ignore */
+      }
+      if (fid) {
+        entries.push({ fid: String(fid), pid: String(yunDirCid), kind: "image" });
+      } else {
+        await appendLog("error", "转存失败，但未能定位本次上传的图片（无 fid），未删除");
+        result.image = { ok: false, skipped: true, error_msg: "未能定位本次上传的图片" };
       }
     }
-    if (!fid) {
-      await appendLog("error", "转存失败，但未能定位本次上传的图片（无 fid），未删除");
-      return { ok: false, skipped: true, error_msg: "未能定位本次上传的图片" };
+    if (!entries.length) return result.image || result.video ? result : null;
+    // 按 pid 分组：同一目录多个 fid 一次 rb/delete
+    const groups = new Map();
+    for (const e of entries) {
+      if (!groups.has(e.pid)) groups.set(e.pid, []);
+      groups.get(e.pid).push(e);
     }
-    const del = await deleteFiles(yunDirCid, [fid]);
-    await appendLog(
-      del.ok ? "ok" : "error",
-      "转存失败，删除本次上传的图片：" + (del.ok ? "已移除" : "失败：" + del.error_msg) + "（fid=" + fid + "）"
-    );
-    return { ok: del.ok, fid, error_msg: del.error_msg };
+    for (const [pid, list] of groups) {
+      const del = await deleteFiles(pid, list.map((e) => e.fid));
+      for (const e of list) {
+        const res = { ok: !!del.ok, fid: e.fid, error_msg: del.ok ? "" : (del.error_msg || "未知错误") };
+        if (e.kind === "video") {
+          result.video = res;
+          await appendLog(
+            res.ok ? "ok" : "error",
+            "转存失败，删除已下载并重命名的影片文件：" +
+              (res.ok ? "已移除" : "失败：" + res.error_msg) + "（fid=" + e.fid + "）"
+          );
+        } else {
+          result.image = res;
+          await appendLog(
+            res.ok ? "ok" : "error",
+            "转存失败，删除本次上传的图片：" +
+              (res.ok ? "已移除" : "失败：" + res.error_msg) + "（fid=" + e.fid + "）"
+          );
+        }
+      }
+    }
+    return result;
   } catch (e) {
     const msg = e && e.message ? e.message : String(e);
-    await appendLog("error", "转存失败，删除本次上传的图片异常：" + msg);
-    return { ok: false, error_msg: msg };
+    await appendLog("error", "转存失败，删除本次上传的图片/影片文件异常：" + msg);
+    return result.image || result.video ? result : { image: { ok: false, error_msg: msg } };
   }
 }
 
@@ -2078,31 +2127,65 @@ async function handleTransferMagnet(msg, sender) {
     }
   }
 
-  const finalOk = addOk && (waitComplete ? !!(watchResult && watchResult.ok) : true);
+  // 图片流程是否成功（用户规范：图片获取 / 上传 / 重命名任一失败 → 本次转存失败）
+  const imageOk = !!(
+    imageRes.ok &&
+    imageUpload &&
+    imageUpload.ok &&
+    imageRename &&
+    imageRename.ok
+  );
+  const imageErrorText = () => {
+    if (!imageRes.ok) return "图片获取失败：" + (imageRes.error || "未知错误");
+    if (!yunDirCid) return "未获取到云下载目录，无法上传图片";
+    if (!imageUpload || !imageUpload.ok)
+      return "图片上传失败：" + ((imageUpload && imageUpload.error_msg) || "未知错误");
+    if (!imageRename || !imageRename.ok)
+      return "图片重命名失败：" + ((imageRename && imageRename.error_msg) || "未知错误");
+    return "图片处理失败";
+  };
+  const watchOk = !!(watchResult && watchResult.ok);
+  const finalOk = addOk && (waitComplete ? watchOk : true) && imageOk;
   const finalError = finalOk
     ? ""
-    : addOk
-      ? (watchResult && watchResult.error) || "下载/重命名处理失败"
-      : res.error_msg || "转存失败";
-  // 失败清理（用户规范）：本次尝试最终失败（下载超时/下载失败未找到任务/重命名失败/移动失败等）
-  // → 删除本次上传到云下载目录的图片；手动单次转存（watch 异步）也在失败后删除（用户确认）。
-  // 仅“旧下载目录删除失败”算成功（renameFileById 返回 ok=true）→ 保留图片。
+    : !addOk
+      ? res.error_msg || "转存失败"
+      : waitComplete && !watchOk
+        ? (watchResult && watchResult.error) || "下载/重命名处理失败"
+        : imageErrorText();
+  // 失败清理（用户规范）：本次尝试最终失败时，删除：
+  //  - 已下载并重命名/移到云下载目录的影片文件（仅下载链路成功、拿到 fid 时）；
+  //  - 本次上传到云下载目录的图片（若已上传）。
+  // 手动单次转存（watch 异步）同样在最终失败后清理（用户确认）；
+  // 仅“旧下载目录删除失败”算成功（renameFileById 返回 ok=true）→ 不清理。
   let imageCleanup = null;
-  if (addOk && imageUpload && imageUpload.ok) {
-    const cleanup = () =>
-      cleanupFailedAttemptImage({
-        yunDirCid,
-        imageUpload,
-        imageRename,
-        beforeIds: imageBeforeIds,
-        imageName: msg.imageName,
-      });
+  let videoCleanup = null;
+  const doFailCleanup = async (wr) => {
+    const wOk = !!(wr && wr.ok);
+    const r = await cleanupFailedAttemptFiles({
+      yunDirCid,
+      videoFid: wOk && wr.fid ? String(wr.fid) : "",
+      videoPid: wOk && wr.pid ? String(wr.pid) : "",
+      imageUpload,
+      imageRename,
+      beforeIds: imageBeforeIds,
+      imageName: msg.imageName,
+    });
+    return r || { image: null, video: null };
+  };
+  if (addOk) {
     if (waitComplete) {
-      if (!finalOk) imageCleanup = await cleanup();
+      if (!finalOk) {
+        const r = await doFailCleanup(watchResult);
+        imageCleanup = r.image || null;
+        videoCleanup = r.video || null;
+      }
     } else if (watchPromise) {
+      // 手动单次转存：watch 异步进行；最终失败（含图片失败）时清理
       watchPromise
         .then((wr) => {
-          if (!wr || !wr.ok) return cleanup();
+          const finalManualOk = addOk && !!(wr && wr.ok) && imageOk;
+          if (!finalManualOk) return doFailCleanup(wr);
         })
         .catch(() => {});
     }
@@ -2111,12 +2194,21 @@ async function handleTransferMagnet(msg, sender) {
     ...res,
     ok: finalOk,
     addOk,
-    stage: addOk ? (waitComplete ? "watch" : "added") : "add",
+    stage: !addOk
+      ? "add"
+      : waitComplete && !watchOk
+        ? "watch"
+        : !imageOk
+          ? "image"
+          : waitComplete
+            ? "watch"
+            : "added",
     error_msg: finalError,
     imageDownload: imageRes,
     imageUpload,
     imageRename,
     imageCleanup,
+    videoCleanup,
     watchResult,
     waitComplete,
   };
